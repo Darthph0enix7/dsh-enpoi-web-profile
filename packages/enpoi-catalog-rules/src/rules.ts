@@ -51,6 +51,14 @@ export interface CatalogEntry {
    * a gate with no known reason falls back to `gated`.
    */
   gateReason?: string
+  /**
+   * True when the provider sync kept a record only because a route-local
+   * reference (a default, chain, persona, or favorite) still names it after the
+   * endpoint stopped advertising it (`source: 'pinned-in-use'`). The record
+   * remains so the reference does not break silently, but it is no longer a
+   * selectable model.
+   */
+  deprecated?: boolean
 }
 
 /** Effective training policy for one provider/model. */
@@ -58,18 +66,25 @@ export type PrivacyPolicy = 'trains' | 'no-train'
 /** Effective training policy, or `unknown` when no curated fact covers it. */
 export type PrivacyVerdict = PrivacyPolicy | 'unknown'
 
-/** Privacy overrides, provider-level plus exact per-model entries. */
+/**
+ * Privacy overrides, provider-level plus exact per-model entries. A `null`
+ * value deletes that one seeded entry; `useSeed: false` disables the curated
+ * seed entirely. Either way, whatever is left unanswered stays `unknown`.
+ */
 export interface PrivacyOverrides {
-  /** Provider route id → policy. */
+  /** Provider route id → policy, or `null` to delete the seeded entry. */
   providers?: Record<string, unknown>
-  /** `provider/model` (or bare model id) → policy; beats the provider entry. */
+  /** `provider/model` (or bare model id) → policy, or `null` to delete the seeded entry; beats the provider entry. */
   models?: Record<string, unknown>
+  /** When false, the curated seed is not applied at all; only this document's entries answer. */
+  useSeed?: boolean
 }
 
 /**
  * Curated privacy seed. Google/Kilo/Mistral free tiers train on content; Groq
  * and paid Mistral models do not. Anything absent stays `unknown` (never
- * treated as safe). The settings document may override every entry.
+ * treated as safe). The settings document may override every entry, delete one
+ * with a `null` value, or disable the seed entirely with `useSeed: false`.
  */
 export const SEED_PRIVACY: { providers: Record<string, PrivacyPolicy>; models: Record<string, PrivacyPolicy> } = Object.freeze({
   providers: Object.freeze({
@@ -113,21 +128,33 @@ function privacyPolicy(value: unknown): PrivacyPolicy | undefined {
 
 /**
  * Merge the curated seed with one document's privacy section (document wins
- * per key, invalid values are ignored rather than trusted).
+ * per key, invalid values are ignored rather than trusted). A `null` document
+ * value deletes that key from the effective maps — the entry then falls back
+ * to the next lookup level, and to `unknown` when none answers. `useSeed:
+ * false` starts from empty maps, so only the document's own entries answer.
  * @param overrides - the `catalogRules.privacy` document section, if any.
  * @returns effective provider and model policy maps.
  */
 export function effectivePrivacy(overrides: PrivacyOverrides | undefined): { providers: Record<string, PrivacyPolicy>; models: Record<string, PrivacyPolicy> } {
-  const providers: Record<string, PrivacyPolicy> = { ...SEED_PRIVACY.providers }
-  const models: Record<string, PrivacyPolicy> = { ...SEED_PRIVACY.models }
+  const useSeed = overrides?.useSeed !== false
+  const providers: Record<string, PrivacyPolicy> = useSeed ? { ...SEED_PRIVACY.providers } : {}
+  const models: Record<string, PrivacyPolicy> = useSeed ? { ...SEED_PRIVACY.models } : {}
   if (overrides?.providers !== undefined && isRecord(overrides.providers)) {
     for (const [key, value] of Object.entries(overrides.providers)) {
+      if (value === null) {
+        delete providers[key]
+        continue
+      }
       const policy = privacyPolicy(value)
       if (policy !== undefined) providers[key] = policy
     }
   }
   if (overrides?.models !== undefined && isRecord(overrides.models)) {
     for (const [key, value] of Object.entries(overrides.models)) {
+      if (value === null) {
+        delete models[key]
+        continue
+      }
       const policy = privacyPolicy(value)
       if (policy !== undefined) models[key] = policy
     }
@@ -158,6 +185,12 @@ export interface CatalogPredicate {
   tools?: boolean
   /** Image input modality. */
   vision?: boolean
+  /** Audio input modality. */
+  audio?: boolean
+  /** Video input modality. */
+  video?: boolean
+  /** PDF (document) input modality. */
+  pdf?: boolean
   /** Reasoning capability. */
   reasoning?: boolean
   /** Context window ≥ N; unknown context fails. */
@@ -174,6 +207,12 @@ export interface CatalogPredicate {
   noTraining?: boolean
   /** Gated marker. */
   gated?: boolean
+  /**
+   * Picker visibility: `true` = the picker shows it, `false` = hidden (a manual
+   * `hiddenModels` pin, a hide rule, or gating). Unknown visibility — an entry
+   * the picker has no decision for — fails both directions.
+   */
+  visible?: boolean
 }
 
 /** One predicate evaluation: whether it matched, and the first failed clause. */
@@ -220,6 +259,21 @@ function hasVision(entry: CatalogEntry): boolean {
   return Array.isArray(entry.input) && (entry.input.includes('image') || entry.input.includes('vision'))
 }
 
+/** Whether the entry carries an audio input modality. */
+function hasAudio(entry: CatalogEntry): boolean {
+  return Array.isArray(entry.input) && entry.input.includes('audio')
+}
+
+/** Whether the entry carries a video input modality. */
+function hasVideo(entry: CatalogEntry): boolean {
+  return Array.isArray(entry.input) && entry.input.includes('video')
+}
+
+/** Whether the entry carries a PDF (document) input modality. */
+function hasPdf(entry: CatalogEntry): boolean {
+  return Array.isArray(entry.input) && entry.input.includes('pdf')
+}
+
 /**
  * Evaluate one predicate against one entry.
  * A predicate with no recognized clauses never matches (a malformed rule must
@@ -227,9 +281,17 @@ function hasVision(entry: CatalogEntry): boolean {
  * @param entry - catalogue entry.
  * @param predicate - predicate clauses (ANDed).
  * @param privacy - pre-resolved privacy verdict for the entry.
+ * @param visible - the picker's visibility decision for the entry; absent in a
+ *   hide-rule evaluation (a hide rule cannot depend on its own result), where
+ *   the `visible` clause therefore fails.
  * @returns the evaluation.
  */
-export function evaluatePredicate(entry: CatalogEntry, predicate: CatalogPredicate, privacy: PrivacyVerdict): PredicateEvaluation {
+export function evaluatePredicate(
+  entry: CatalogEntry,
+  predicate: CatalogPredicate,
+  privacy: PrivacyVerdict,
+  visible?: (entry: CatalogEntry) => boolean | undefined,
+): PredicateEvaluation {
   let clauses = 0
   const fail = (failed: string): PredicateEvaluation => ({ matched: false, failed })
 
@@ -250,6 +312,18 @@ export function evaluatePredicate(entry: CatalogEntry, predicate: CatalogPredica
   if (predicate.vision !== undefined) {
     clauses += 1
     if (predicate.vision !== hasVision(entry)) return fail(predicate.vision ? 'vision' : 'no vision')
+  }
+  if (predicate.audio !== undefined) {
+    clauses += 1
+    if (predicate.audio !== hasAudio(entry)) return fail(predicate.audio ? 'audio' : 'no audio')
+  }
+  if (predicate.video !== undefined) {
+    clauses += 1
+    if (predicate.video !== hasVideo(entry)) return fail(predicate.video ? 'video' : 'no video')
+  }
+  if (predicate.pdf !== undefined) {
+    clauses += 1
+    if (predicate.pdf !== hasPdf(entry)) return fail(predicate.pdf ? 'pdf' : 'no pdf')
   }
   if (predicate.reasoning !== undefined) {
     clauses += 1
@@ -285,6 +359,15 @@ export function evaluatePredicate(entry: CatalogEntry, predicate: CatalogPredica
     clauses += 1
     if (predicate.gated !== (entry.gated === true)) return fail(predicate.gated ? 'gated' : 'not gated')
   }
+  if (predicate.visible !== undefined) {
+    clauses += 1
+    // Unknown visibility fails both directions: a group must never adopt an
+    // entry the picker cannot show (or hide one it cannot vouch for).
+    const decision = visible?.(entry)
+    if (decision === undefined || predicate.visible !== decision) {
+      return fail(predicate.visible ? 'visible' : 'hidden')
+    }
+  }
 
   return clauses === 0 ? fail('empty predicate') : { matched: true }
 }
@@ -302,6 +385,9 @@ export function describePredicate(predicate: CatalogPredicate): string {
   if (predicate.maxPrice !== undefined) parts.push(`price ≤ ${String(predicate.maxPrice)}`)
   if (predicate.tools !== undefined) parts.push(predicate.tools ? 'tool-calling' : 'no tool-calling')
   if (predicate.vision !== undefined) parts.push(predicate.vision ? 'vision' : 'no vision')
+  if (predicate.audio !== undefined) parts.push(predicate.audio ? 'audio' : 'no audio')
+  if (predicate.video !== undefined) parts.push(predicate.video ? 'video' : 'no video')
+  if (predicate.pdf !== undefined) parts.push(predicate.pdf ? 'pdf' : 'no pdf')
   if (predicate.reasoning !== undefined) parts.push(predicate.reasoning ? 'reasoning' : 'no reasoning')
   if (predicate.minContextWindow !== undefined) parts.push(`context ≥ ${String(predicate.minContextWindow)}`)
   if (predicate.provider !== undefined) parts.push(`provider ${predicate.provider}`)
@@ -312,6 +398,8 @@ export function describePredicate(predicate: CatalogPredicate): string {
   else if (predicate.noTraining === false) parts.push('trains-on-content')
   if (predicate.gated === true) parts.push('gated')
   else if (predicate.gated === false) parts.push('not gated')
+  if (predicate.visible === true) parts.push('visible')
+  else if (predicate.visible === false) parts.push('hidden')
   return parts.length > 0 ? parts.join(' + ') : 'empty predicate'
 }
 
@@ -373,7 +461,7 @@ export function parseCatalogPredicate(raw: unknown, context: string, warnings: s
     return {}
   }
   const predicate: CatalogPredicate = {}
-  const booleanKeys = ['zeroPrice', 'tools', 'vision', 'reasoning', 'noTraining', 'gated'] as const
+  const booleanKeys = ['zeroPrice', 'tools', 'vision', 'audio', 'video', 'pdf', 'reasoning', 'noTraining', 'gated', 'visible'] as const
   for (const key of booleanKeys) {
     const value = raw[key]
     if (value === undefined) continue
@@ -508,19 +596,17 @@ export function isGated(entry: Pick<CatalogEntry, 'provider' | 'id' | 'gated'>, 
 }
 
 /**
- * Merge the picker's existing manual hidden pins (`uiPreferences.hiddenModels`,
- * the map the Models settings page writes) into a parsed rules document as
- * manual hidden overrides. Manual pins always beat rules, and this keeps the
- * two manual sources — uiPreferences and catalogRules.overrides — one concept.
- * @param rules - parsed rules document.
- * @param hiddenModels - raw `uiPreferences.hiddenModels` value, if any.
- * @returns a document whose manual hidden map is the union.
+ * Union one raw picker pin map into a document override map. Malformed rows
+ * (non-array values, non-string or blank ids) are skipped rather than trusted.
+ * @param pins - the document's current override map.
+ * @param raw - raw `uiPreferences` pin map, if any.
+ * @returns the merged map plus whether it gained an id, or undefined when `raw` is not a map.
  */
-export function withHiddenPins(rules: ParsedRules, hiddenModels: unknown): ParsedRules {
-  if (!isRecord(hiddenModels)) return rules
-  const merged: Record<string, readonly string[]> = { ...rules.overrides.hidden }
+function mergePins(pins: Record<string, readonly string[]>, raw: unknown): { pins: Record<string, readonly string[]>; changed: boolean } | undefined {
+  if (!isRecord(raw)) return undefined
+  const merged: Record<string, readonly string[]> = { ...pins }
   let changed = false
-  for (const [provider, models] of Object.entries(hiddenModels)) {
+  for (const [provider, models] of Object.entries(raw)) {
     if (!Array.isArray(models)) continue
     const current = new Set(merged[provider] ?? [])
     for (const model of models) {
@@ -532,10 +618,43 @@ export function withHiddenPins(rules: ParsedRules, hiddenModels: unknown): Parse
       changed = true
     }
   }
-  if (!changed) return rules
+  return { pins: merged, changed }
+}
+
+/**
+ * Merge the picker's existing manual hidden pins (`uiPreferences.hiddenModels`,
+ * the map the Models settings page writes) into a parsed rules document as
+ * manual hidden overrides. Manual pins always beat rules, and this keeps the
+ * two manual sources — uiPreferences and catalogRules.overrides — one concept.
+ * @param rules - parsed rules document.
+ * @param hiddenModels - raw `uiPreferences.hiddenModels` value, if any.
+ * @returns a document whose manual hidden map is the union.
+ */
+export function withHiddenPins(rules: ParsedRules, hiddenModels: unknown): ParsedRules {
+  const merged = mergePins(rules.overrides.hidden, hiddenModels)
+  if (merged === undefined || !merged.changed) return rules
   return Object.freeze({
     ...rules,
-    overrides: Object.freeze({ ...rules.overrides, hidden: Object.freeze(merged) }),
+    overrides: Object.freeze({ ...rules.overrides, hidden: Object.freeze(merged.pins) }),
+  })
+}
+
+/**
+ * Merge the picker's explicit shown pins (`uiPreferences.shownModels`) into a
+ * parsed rules document as manual shown overrides, the mirror of
+ * {@link withHiddenPins}. A shown pin resolves the entry visible even when
+ * gated or matched by a hide rule; a hidden pin naming the same entry still
+ * wins, per the precedence in {@link decideVisibility}.
+ * @param rules - parsed rules document.
+ * @param shownModels - raw `uiPreferences.shownModels` value, if any.
+ * @returns a document whose manual shown map is the union.
+ */
+export function withShownPins(rules: ParsedRules, shownModels: unknown): ParsedRules {
+  const merged = mergePins(rules.overrides.shown, shownModels)
+  if (merged === undefined || !merged.changed) return rules
+  return Object.freeze({
+    ...rules,
+    overrides: Object.freeze({ ...rules.overrides, shown: Object.freeze(merged.pins) }),
   })
 }
 

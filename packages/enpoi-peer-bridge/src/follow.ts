@@ -12,6 +12,38 @@
 
 import type { PeerEventRecord } from './peer-client.js'
 
+/** Default quiet window after a terminal before a followed session is accepted as settled. */
+export const DEFAULT_SETTLE_QUIET_MS = 2_000
+
+/** Signals deciding whether a followed session is provably quiet. */
+export interface PeerSettleSignals {
+  /** Latest terminal `turn/end` folded from the follow. */
+  readonly terminal?: TurnTerminal
+  /** Latch reported by the newest state frame. */
+  readonly latch?: string
+  /** Live descendants reported by the newest state frame. */
+  readonly activeDescendants?: number
+  /** Whether the descendant count is exact; false leaves settling to the quiet window. */
+  readonly descendantsExact?: boolean
+  /** Pending ask count reported by the newest state frame. */
+  readonly pendingAskCount?: number
+}
+
+/**
+ * Whether a followed session is settled: a terminal arrived, no ask or
+ * descendant is live, and the latch is not running/waiting. Absent signals
+ * leave settling to the quiet window.
+ * @param state - latest observed signals.
+ * @returns true only when the session is provably quiet.
+ */
+export function isPeerSessionSettled(state: PeerSettleSignals | undefined): boolean {
+  if (state === undefined || state.terminal === undefined) return false
+  if ((state.pendingAskCount ?? 0) > 0) return false
+  if ((state.activeDescendants ?? 0) > 0) return false
+  if (state.descendantsExact === false) return false
+  return state.latch === undefined || state.latch === 'unknown' || state.latch === 'idle'
+}
+
 /** Structured turn failure carried by `turn/end{reason:'error'}`. */
 export interface TurnFailure {
   readonly code?: string
@@ -37,6 +69,33 @@ export function recordRpcId(record: PeerEventRecord): string | undefined {
   const source = field(record.data, 'source')
   const rpcId = field(source, 'rpcId')
   return typeof rpcId === 'string' ? rpcId : undefined
+}
+
+/** Prefix the host puts on the durable `rpcId` of a peer-originated prompt. */
+const PEER_PROMPT_RPC_PREFIX = 'peer.prompt:'
+
+/**
+ * Read the caller's request id from a prompt admission record.
+ *
+ * The host rewrites the durable `rpcId` of a peer prompt to
+ * `peer.prompt:"<alias>":<requestId>` (see `packages/api/peer/src/host.ts`
+ * `peerPromptRpcId`), so the caller's own id is the part after the alias. A
+ * record that is not a peer prompt carries its `rpcId` verbatim.
+ * @param record - durable event record.
+ * @returns the caller's request id, or undefined when the record is not a prompt admission.
+ */
+export function recordPromptRequestId(record: PeerEventRecord): string | undefined {
+  const raw = recordRpcId(record)
+  if (raw === undefined) return undefined
+  if (!raw.startsWith(PEER_PROMPT_RPC_PREFIX)) return raw
+  const rest = raw.slice(PEER_PROMPT_RPC_PREFIX.length)
+  if (!rest.startsWith('"')) return raw
+  // `"<alias>":<requestId>`; the alias is a JSON string, so its closing quote
+  // is followed by the separator colon.
+  const separator = rest.indexOf('":')
+  if (separator < 0) return raw
+  const requestId = rest.slice(separator + 2)
+  return requestId === '' ? undefined : requestId
 }
 
 /** Read `data.source.participant` from a `user/message` record. */
@@ -105,6 +164,17 @@ export function contentText(content: unknown): string {
 export function recordUserText(record: PeerEventRecord): string {
   if (record.type !== 'user/message') return ''
   return contentText(field(record.data, 'content'))
+}
+
+/**
+ * Read `data.source.kind` from a `user/message` record.
+ * @param record - durable event record.
+ * @returns the source kind, or undefined when the record carries none.
+ */
+export function recordSourceKind(record: PeerEventRecord): string | undefined {
+  if (record.type !== 'user/message') return undefined
+  const kind = field(field(record.data, 'source'), 'kind')
+  return typeof kind === 'string' ? kind : undefined
 }
 
 function field(value: unknown, key: string): unknown {

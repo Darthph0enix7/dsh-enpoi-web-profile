@@ -1,3 +1,10 @@
+# NON-RUNTIME SNAPSHOT — do not edit for behavior.
+# No loader or installer reads this tree. The live composition is the inline
+# `preset-<id>` row in ../../cordis.patch.yml (`config.plugins`), and
+# scripts/install.sh deliberately skips `presets/` when seeding the profile.
+# Retained only as a fixture/reference for profile tests; the only file read
+# is agent.cordis.yml, by profile/web/packages/enpoi-debug/tests/tools.spec.ts.
+# Edits here do not affect a running deployment.
 # The `code` agent preset: the standard coding agent, presented as Code Mode.
 #
 # Everything in `standard` is here unchanged. What is added is the `tool-presentation`
@@ -46,7 +53,15 @@
       files or ask. Prefer restarting services over rebooting; prefer rolling
       back over digging deeper when a change degrades a live service. Respect
       the host's resource budget. Report state changes in short bullet
-      summaries.
+      summaries. For multi-step host operations, pin the plan and critical
+      facts (service names, ports, rollback steps) on the whiteboard before
+      delegating or pausing; the keeper checkpoints sessions automatically and
+      children only read the board. Delegation: scoped implementation or checks
+      go to a fixer, codebase mapping to an explorer, and any live-web question
+      (releases, docs, pricing) to ONE librarian with a research dial (standard
+      default) — the librarian archives with custom_research-fetch and verifies
+      with custom_research-verify; never fetch or extract web pages in this
+      session.
 
 - id: agent-instructions
   name: '@deepseek-ai/dsh-agent-instructions'
@@ -232,30 +247,31 @@
   config:
     - id: tool-subagent-control
       name: '@deepseek-ai/dsh-tool-subagent-control'
-      # Enpoi: enabled for RECOVERY. send_message continues a child that
-      # stopped before its end result — the settlement notice names its
-      # session id and stop reason. New work stays a fresh dispatch (see
+      config:
+        # One row registers send_message, list_agents, wait_agent and, when
+        # enabled, interrupt_agent. Enpoi keeps interrupt_agent off: cancellation
+        # belongs to Stop-all and the settlement notices.
+        interrupt: false
+      # Enpoi: send_message continues a child that stopped before its end
+      # result — the settlement notice names its session id and stop reason.
+      # list_agents discovers this parent's continuable children for that
+      # recovery flow; wait_agent blocks only when the very next step genuinely
+      # needs a child's result. New work stays a fresh dispatch (see
       # tool-subagent).
-
-    - id: tool-subagent-list-agents
-      name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
-      # Enpoi: enabled with send_message — lists this parent's continuable
-      # children by id for the recovery flow.
 
     - id: tool-subagent
       name: '@deepseek-ai/dsh-tool-subagent'
       config:
         provider: spawn
         toolName: subagent
-        # Enpoi: new work is always a fresh session. Background dispatches are
-        # continuable fibers whose settlement notice carries the child's final
-        # report and wakes/steers this session (no job ids, no job_output, no
-        # tool-jobs notices). Recovery is deliberate: a child that stopped
-        # before its end result names its session id and stop reason in the
-        # notice, and send_message below continues that session with its
-        # history. run_in_background: false waits in the tool result. Only the
-        # Oracle keeps a session across a query, inside its own plugin.
-        backgroundMode: continuable
+        # Enpoi: every dispatch starts a new, independent child and returns its
+        # name immediately — there is no foreground mode and no job id. The
+        # child's completion notice carries its final report and wakes or steers
+        # this session (no job_output, no tool-jobs notices). Recovery is
+        # deliberate: a child that stopped before its end result names its
+        # session id and stop reason in the notice, and send_message continues
+        # that session with its history. Only the Oracle keeps a session across
+        # a query, inside its own plugin.
 
     - id: tool-subagent-fork
       name: '@deepseek-ai/dsh-tool-subagent'
@@ -267,7 +283,6 @@
       config:
         provider: fork
         toolName: subagent_fork
-        backgroundMode: continuable
 
     # Production dsh does not install these optional providers. Install the
     # matching Bundle in this Profile and restart the Host, then copy this
@@ -279,7 +294,6 @@
       config:
         provider: codex
         toolName: subagent_codex
-        backgroundMode: one-shot
         maxDepth: provider-managed
 
     - id: tool-subagent-claude-code
@@ -288,7 +302,6 @@
       config:
         provider: claude-code
         toolName: subagent_claude_code
-        backgroundMode: one-shot
         maxDepth: provider-managed
 
     - id: workflow-ptc

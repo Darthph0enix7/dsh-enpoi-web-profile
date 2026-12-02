@@ -17,9 +17,10 @@
  * @module dsh-enpoi-tool-groups
  */
 
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import { createScope, scopeOf } from '@deepseek-ai/dsh-scope'
+import { listRoleRegistry } from '@deepseek-ai/dsh-tool-subagent'
 import type { Scope } from '@deepseek-ai/dsh-scope'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
@@ -27,11 +28,14 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import type { ToolExecution, ToolRunContext, PreToolDecision } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import { readOrchestrationDocument, type SettingsDocumentReader } from 'dsh-enpoi-contracts'
+import { readOrchestrationDocument, readSettingsDocument, type SettingsDocumentReader } from 'dsh-enpoi-contracts'
 import {
-  denyNames, groupVisibleTo, planGroupAction, preAttachFor, renderMenuText, resolveToolGroups, seatOfDescriptorLabel,
+  denyNames, planGroupAction, preAttachFor, renderMenuText, resolveToolGroups, seatOfDescriptorLabel,
+  toolGroupRows, type ToolGroupRow,
   type ResolvedToolGroups,
 } from './catalog.js'
+import { toolGroupControlRoot } from './control-root.js'
+import { localeFromPreference, type HostLocale } from './locales.js'
 import { toolGroupsProjection, type ToolGroupsProjectionState } from './projection.js'
 
 /** Cordis plugin name. */
@@ -95,6 +99,30 @@ export interface ToolGroupsSeams {
   readonly log?: (line: string) => void
 }
 
+/**
+ * The one live presentation filter per agent, shared by every preset mount in
+ * this process.
+ *
+ * A preset switch REBINDS the agent's scope parent to the new preset's
+ * retained generation (`agent-preset-registry` `bind()`); the old generation
+ * stays mounted because other Sessions still use it. The old filter is a
+ * `tools.restrict()` effect on the agent's own tool layer, so it outlives the
+ * switch and intersects the new seat's filter — a creator group attached after
+ * an orchestrator switch stayed denied by the orchestrator's filter. A
+ * module-level registry (all generation mounts evaluate this same module) lets
+ * whichever instance installs for the agent first lift the previous one, so a
+ * switch leaves exactly one seat's filter on that agent.
+ */
+const liveAgentRestrictions = new Map<string, { dispose: () => void }>()
+/** Per-agent prompt-section scopes installed by a trusted host. */
+const liveContextScopes = new Map<string, { dispose: () => void }>()
+
+/** Stable identity for one agent (its session id). */
+function restrictionKeyOf(agent: Agent): string | undefined {
+  const id = (agent.session as { id?: unknown } | undefined)?.id
+  return typeof id === 'string' && id.length > 0 ? id : undefined
+}
+
 /** The default installer: one plugin-owned scope per agent, restrictions keyed by the agent. */
 function scopeInstaller(ctx: Context): RestrictionInstaller {
   const scopes = new WeakMap<Agent, Scope>()
@@ -103,15 +131,32 @@ function scopeInstaller(ctx: Context): RestrictionInstaller {
       let scope = scopes.get(agent)
       if (scope === undefined) {
         // Tagged with the AGENT key: `tools.restrict` then lands on that
-        // agent's own layer, so the filter covers this session alone. The
-        // scope is owned by this plugin instance, so a preset switch disposes
-        // the old filter with the old mount instead of leaving it intersecting.
+        // agent's own layer, so the filter covers this session alone.
         scope = createScope(ctx, agent)
         scopes.set(agent, scope)
       }
-      return scope.ctx.tools.restrict({ deny: [...deny] })
+      const dispose = scope.ctx.tools.restrict({ deny: [...deny] })
+      const key = restrictionKeyOf(agent)
+      if (key === undefined) return dispose
+      // Lift any filter a previous preset mount installed for this agent BEFORE
+      // publishing the new one, so the two never intersect.
+      const previous = liveAgentRestrictions.get(key)
+      let live = true
+      const record = {
+        dispose: () => {
+          if (!live) return
+          live = false
+          if (liveAgentRestrictions.get(key) === record) liveAgentRestrictions.delete(key)
+          dispose()
+        },
+      }
+      liveAgentRestrictions.set(key, record)
+      previous?.dispose()
+      return record.dispose
     },
     release(agent) {
+      const key = restrictionKeyOf(agent)
+      if (key !== undefined) liveAgentRestrictions.get(key)?.dispose()
       const scope = scopes.get(agent)
       if (scope === undefined) return
       scopes.delete(agent)
@@ -170,15 +215,7 @@ function parseAction(args: unknown): { action: 'list' | 'attach' | 'detach'; gro
 }
 
 /** One group row in the meta-tool output. */
-interface GroupRow {
-  readonly id: string
-  readonly label: string
-  readonly purpose: string
-  readonly mode: string
-  readonly enabled: boolean
-  readonly attached: boolean
-  readonly members: readonly string[]
-}
+type GroupRow = ToolGroupRow
 
 /** The meta-tool value. */
 interface ToolGroupsValue {
@@ -273,9 +310,44 @@ function mount(ctx: Context, config: Config, seams: ToolGroupsSeams): void {
   const states = new Map<string, AgentState>()
   /** Session ids whose fail-open restriction failure was already reported. */
   const reportedInert = new Set<string>()
+  /** Membership warnings already logged (one line per distinct drop). */
+  const warnedMembers = new Set<string>()
+  /** Cached live tool roster; `null` means "rebuild on the next resolve". */
+  let toolRoster: ReadonlySet<string> | undefined | null = null
+
+  /**
+   * The live registry roster used to validate operator-provided member names.
+   * Built from this preset scope's view (global plus scoped registrations) and
+   * rebuilt on `tools/change`, so a tool registered later is known to the next
+   * resolve. Undefined (no roster, or an empty registry view) disables
+   * validation entirely — fail open.
+   */
+  const knownToolNames = (): ReadonlySet<string> | undefined => {
+    if (toolRoster !== null) return toolRoster
+    try {
+      const names = ctx.tools.schemas(scopeOf(ctx)).map(tool => tool.name)
+      toolRoster = names.length === 0 ? undefined : new Set(names)
+    } catch {
+      toolRoster = undefined
+    }
+    return toolRoster
+  }
+  ctx.on('tools/change', () => { toolRoster = null })
+
+  /** The locale the shipped group copy renders in; falls back to the host environment. */
+  const textLocale = (): HostLocale =>
+    localeFromPreference(readSettingsDocument(settings, 'locale')?.['preference'])
 
   /** Resolve the catalog hot: operator edits apply to the next ensure. */
-  const catalog = (): ResolvedToolGroups => resolveToolGroups(readOrchestrationDocument(settings))
+  const catalog = (): ResolvedToolGroups => resolveToolGroups(readOrchestrationDocument(settings), {
+    roster: knownToolNames(),
+    locale: textLocale(),
+    warn: (message) => {
+      if (warnedMembers.has(message)) return
+      warnedMembers.add(message)
+      ctx.logger?.warn(`enpoi-tool-groups: ${message}`)
+    },
+  })
 
   /**
    * The seat identity that governs one agent. A delegated child inherits the
@@ -405,8 +477,8 @@ function mount(ctx: Context, config: Config, seams: ToolGroupsSeams): void {
       const durable = state === undefined ? null : plannedAttached(state.agent, groups)
       const pending = durable?.filter(groupId => !appliedSet.has(groupId)) ?? []
       // The seat filter keeps a seat-restricted group (the creator's authoring
-      // tools) out of every other seat's menu: no agent reads a family it can
-      // never attach.
+      // tools) out of every other seat's surface: the menu still names the
+      // family in a seat-only notice, without an attach state or affordance.
       return renderMenuText(groups, appliedSet, pending, seatOfAgent(context.scope as Agent))
     },
   })
@@ -414,7 +486,7 @@ function mount(ctx: Context, config: Config, seams: ToolGroupsSeams): void {
   // The meta-tool: visible to every agent of this preset, never group-filtered.
   ctx.tools.register({
     name: TOOL_GROUPS_TOOL,
-    description: 'List, attach, or detach on-demand tool groups. On-demand groups (peer interconnect, debug/observability) stay out of the tool list until attached; after `attach` the group\'s tools become callable only FROM THE NEXT TURN, so end the turn after attaching before calling them. Static groups are always on and cannot be attached or detached.',
+    description: 'List, attach, or detach on-demand tool groups. On-demand groups (shipped families and operator-defined custom groups) stay out of the tool list until attached; after `attach` the group\'s tools become callable only FROM THE NEXT TURN, so end the turn after attaching before calling them. Static groups are always on and cannot be attached or detached.',
     parameters: {
       type: 'object',
       properties: {
@@ -447,17 +519,7 @@ function mount(ctx: Context, config: Config, seams: ToolGroupsSeams): void {
       const durable = plannedAttached(agent, groups)
       const attached = durable ?? applied
       const seat = seatOfAgent(agent)
-      const rows: GroupRow[] = groups.groups
-        .filter(group => group.mode === 'on-demand' && group.enabled && groupVisibleTo(group, seat))
-        .map(group => ({
-          id: group.id,
-          label: group.label,
-          purpose: group.purpose,
-          mode: group.mode,
-          enabled: group.enabled,
-          attached: attached.includes(group.id),
-          members: [...group.members],
-        }))
+      const rows: GroupRow[] = toolGroupRows(groups, attached, seat)
       if (action === 'list') {
         return { ok: true, action, group: '', attached: [...attached], groups: rows, reason: '' }
       }
@@ -478,15 +540,157 @@ function mount(ctx: Context, config: Config, seams: ToolGroupsSeams): void {
     throw new Error(`tool "${TOOL_GROUPS_TOOL}" did not register into this preset scope`)
   }
 
-  // One boot witness line: the preset row is otherwise silent on success.
+  // Boot witness lines: the preset row is otherwise silent on success; the
+  // membership line carries the EFFECTIVE (post-override) members, so an
+  // operator edit is verifiable from the boot log alone.
   const resolved = catalog()
   const onDemand = resolved.groups.filter(group => group.mode === 'on-demand' && group.enabled).map(group => group.id)
   const log = seams.log ?? ((line: string) => { process.stderr.write(line) })
   log(`[enpoi-tool-groups] mounted (seat=${seat}, ${String(resolved.groups.length)} groups, on-demand: ${onDemand.join(', ') || 'none'})\n`)
+  const membership = resolved.groups
+    .map(group => `${group.id}${group.enabled ? '' : '(disabled)'}=${group.members.join('|') || '(none)'}`)
+    .join(' ')
+  log(`[enpoi-tool-groups] effective membership (seat=${seat}): ${membership}\n`)
+
+  // Per-session control seam for trusted hosts (peer create). It appends the
+  // same durable change event the model-facing tool uses, then re-applies the
+  // restriction immediately so the FIRST turn sees the requested set. Only the
+  // orchestrator mount provides it; a session on another preset is refused
+  // rather than silently filtered by the wrong seat.
+  const controlHandler = async (agent: Agent, selection: { readonly attach?: readonly string[], readonly detach?: readonly string[] }) => {
+      if (agent.session.header.agentPreset !== seat) {
+        throw new Error(`tool group control is not available for preset ${JSON.stringify(agent.session.header.agentPreset ?? 'default')}`)
+      }
+      const groups = catalog()
+      const durable = plannedAttached(agent, groups)
+      if (durable === null) throw new Error('tool groups are unavailable in this session')
+      const previous = [...durable]
+      let attached = new Set(durable)
+      const sessionSeat = seatOfAgent(agent)
+      // Pure prevalidation: every refusal happens before any event or filter.
+      for (const groupId of selection.attach ?? []) {
+        const planned = planGroupAction(groups, attached, 'attach', groupId, sessionSeat)
+        if (!planned.ok) throw new Error(planned.reason)
+        attached = new Set(planned.attached)
+      }
+      for (const groupId of selection.detach ?? []) {
+        const planned = planGroupAction(groups, attached, 'detach', groupId, sessionSeat)
+        if (!planned.ok) throw new Error(planned.reason)
+        attached = new Set(planned.attached)
+      }
+      const final = groups.groups.filter(group => attached.has(group.id)).map(group => group.id)
+      // Probe the exact filter first. The probe is disposed immediately; a
+      // filter that cannot install fails the create before the durable event.
+      const deny = denyNames(groups, attached)
+      let probe: (() => void) | undefined
+      try {
+        if (deny.length > 0) probe = installer.install(agent, deny)
+      } finally {
+        probe?.()
+      }
+      agent.session.append(CHANGE_EVENT, { attached: final }, { ignorable: true })
+      const state = ensure(agent)
+      const applied = state?.applied
+      if (applied === null || applied === undefined || applied.length !== final.length
+        || applied.some((id, index) => id !== final[index])) {
+        // Compensate: restore the durable previous set and fail closed. The
+        // caller disposes a freshly created session, so no partial create is
+        // ever adopted.
+        try {
+          agent.session.append(CHANGE_EVENT, { attached: previous }, { ignorable: true })
+          safeEnsure(agent)
+        } catch (error) {
+          throw new Error(`tool group filter failed to install and could not be reverted: ${String(error)}`)
+        }
+        throw new Error('tool group filter failed to install for the requested set')
+      }
+      return { attached: final }
+  }
+  // A host-level plugin (worker startup) owns the service; each preset mount
+  // registers its seat handler in the shared process registry.
+  const controlRegistry = ((globalThis as Record<symbol, unknown>)[Symbol.for('dsh.enpoi.toolGroupControl')]
+    ??= new WeakMap<object, Map<string, typeof controlHandler>>()) as WeakMap<object, Map<string, typeof controlHandler>>
+  const controlRoot = toolGroupControlRoot(ctx)
+  const handlers = controlRegistry.get(controlRoot) ?? new Map<string, typeof controlHandler>()
+  handlers.set(seat, controlHandler)
+  controlRegistry.set(controlRoot, handlers)
+
+  // Host-plane Remote namespace: outside clients (TUI, worker) read and change
+  // an existing Session through the same catalogue, durable projection, and
+  // per-seat control handler this mount uses. Imported lazily so the `@Remote`
+  // decorator stays out of the unit-test import graph; the first preset mount
+  // with a Typert binding registers the namespace on the Host root once.
+  if (ctx.get('typert') !== undefined) {
+    void import('./remote.js').then((remote) => {
+      try {
+        remote.mountToolGroupsRemote(controlRoot)
+      } catch (error: unknown) {
+        ctx.logger?.warn(`enpoi-tool-groups: toolGroups remote mount failed: ${String(error)}`)
+      }
+    }).catch((error: unknown) => {
+      ctx.logger?.warn(`enpoi-tool-groups: toolGroups remote module failed to load: ${String(error)}`)
+    })
+  }
+
+  const contextHandler = async (agent: Agent, fields: { readonly systemAppend?: string, readonly persona?: string }, record = true) => {
+    if (agent.session.header.agentPreset !== seat) {
+      throw new Error(`session context is not available for preset ${JSON.stringify(agent.session.header.agentPreset ?? 'default')}`)
+    }
+    const key = restrictionKeyOf(agent)
+    if (key === undefined) throw new Error('session context requires an identified agent')
+    // Resolve every input before creating a scope or appending anything.
+    let personaText: string | undefined
+    if (fields.persona !== undefined) {
+      const role = listRoleRegistry(ctx.get('settings') as never)[fields.persona]
+      if (role === undefined || role.persona === undefined || role.persona.trim() === '') {
+        throw new Error(`persona ${JSON.stringify(fields.persona)} is not an available role persona`)
+      }
+      personaText = role.persona
+    }
+    const previous = liveContextScopes.get(key)
+    const scope = createScope(ctx, agent)
+    const disposers: Array<() => void> = []
+    let committed = false
+    try {
+      if (personaText !== undefined) {
+        disposers.push(scope.ctx.systemPrompt.section({ name: 'peer:persona', order: 10_210, text: personaText }))
+      }
+      if (fields.systemAppend !== undefined) {
+        disposers.push(scope.ctx.systemPrompt.section({ name: 'peer:system-append', order: 10_250, text: fields.systemAppend }))
+      }
+      if (record) {
+        agent.session.append('peer/session-context', {
+          ...(fields.systemAppend === undefined ? {} : { systemAppend: fields.systemAppend }),
+          ...(fields.persona === undefined ? {} : { persona: fields.persona }),
+        }, { ignorable: true })
+      }
+      committed = true
+    } finally {
+      if (!committed) {
+        for (const dispose of disposers) dispose()
+        void scope.dispose()
+      }
+    }
+    liveContextScopes.set(key, {
+      dispose: () => {
+        for (const dispose of disposers) dispose()
+        void scope.dispose()
+        liveContextScopes.delete(key)
+      },
+    })
+    previous?.dispose()
+  }
+  const contextRegistry = ((globalThis as Record<symbol, unknown>)[Symbol.for('dsh.enpoi.peerSessionContext')]
+    ??= new WeakMap<object, Map<string, typeof contextHandler>>()) as WeakMap<object, Map<string, typeof contextHandler>>
+  const contextHandlers = contextRegistry.get(controlRoot) ?? new Map<string, typeof contextHandler>()
+  contextHandlers.set(seat, contextHandler)
+  contextRegistry.set(controlRoot, contextHandlers)
 
   // Lifecycle: base surface at creation, turn-boundary commit, release on disposal.
   ctx.on('agent/created', ({ agent }) => { safeEnsure(agent) })
   ctx.on('agent/disposed', ({ agent }) => {
+    const contextKey = restrictionKeyOf(agent)
+    if (contextKey !== undefined) liveContextScopes.get(contextKey)?.dispose()
     const state = states.get(agent.session.id)
     if (state === undefined) return
     state.restriction?.()
@@ -578,14 +782,21 @@ function mount(ctx: Context, config: Config, seams: ToolGroupsSeams): void {
       if (state !== undefined) safeEnsure(state.agent)
       return
     }
-    // A preset switch mounts a fresh plugin instance; re-ensure through it.
+    // A preset switch rebinds the agent to the new preset's retained
+    // generation, which already has its own mounted instance — that instance
+    // never saw `agent/created` for this agent, so it has no state to re-ensure
+    // and the first turn after the switch would keep the OLD seat's filter.
+    // Resolve the live agent and install THIS instance's seat filter now (the
+    // module-level registry lifts the previous one), so the first turn after a
+    // switch already sees the new tool surface.
     if ((event.type as string) === PRESET_SELECTED_EVENT) {
-      const state = states.get(session.id)
-      if (state !== undefined) safeEnsure(state.agent)
+      const live = states.get(session.id)?.agent
+        ?? (ctx.get('agents') as { get?: (id: string) => Agent | undefined } | undefined)?.get?.(session.id)
+      if (live !== undefined) safeEnsure(live)
     }
   })
 }
 
-export { resolveToolGroups, denyNames, groupVisibleTo, planGroupAction, preAttachFor, renderMenuText, seatOfDescriptorLabel, SHIPPED_TOOL_GROUPS } from './catalog.js'
+export { resolveToolGroups, denyNames, groupVisibleTo, planGroupAction, preAttachFor, renderMenuText, seatOfDescriptorLabel, toolGroupRows, SHIPPED_TOOL_GROUPS } from './catalog.js'
 export { toolGroupsProjection, applyToolGroupsProjection } from './projection.js'
-export type { ResolvedToolGroups, ToolGroupDefinition, ToolGroupMode } from './catalog.js'
+export type { ResolvedToolGroups, ResolveToolGroupsOptions, ToolGroupDefinition, ToolGroupMode, ToolGroupRow } from './catalog.js'

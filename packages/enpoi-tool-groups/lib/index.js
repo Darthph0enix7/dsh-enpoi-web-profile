@@ -1,161 +1,137 @@
+var __create = Object.create;
 var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __knownSymbol = (name2, symbol2) => (symbol2 = Symbol[name2]) ? symbol2 : Symbol.for("Symbol." + name2);
+var __typeError = (msg) => {
+  throw TypeError(msg);
+};
+var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
+var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+var __esm = (fn, res) => function __init() {
+  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+};
 var __export = (target, all) => {
   for (var name2 in all)
     __defProp(target, name2, { get: all[name2], enumerable: true });
 };
+var __decoratorStart = (base) => [, , , __create(base?.[__knownSymbol("metadata")] ?? null)];
+var __decoratorStrings = ["class", "method", "getter", "setter", "accessor", "field", "value", "get", "set"];
+var __expectFn = (fn) => fn !== void 0 && typeof fn !== "function" ? __typeError("Function expected") : fn;
+var __decoratorContext = (kind, name2, done, metadata, fns) => ({ kind: __decoratorStrings[kind], name: name2, metadata, addInitializer: (fn) => done._ ? __typeError("Already initialized") : fns.push(__expectFn(fn || null)) });
+var __decoratorMetadata = (array2, target) => __defNormalProp(target, __knownSymbol("metadata"), array2[3]);
+var __runInitializers = (array2, flags, self, value) => {
+  for (var i = 0, fns = array2[flags >> 1], n = fns && fns.length; i < n; i++) flags & 1 ? fns[i].call(self) : value = fns[i].call(self, value);
+  return value;
+};
+var __decorateElement = (array2, flags, name2, decorators, target, extra) => {
+  var fn, it, done, ctx, access, k = flags & 7, s = !!(flags & 8), p = !!(flags & 16);
+  var j = k > 3 ? array2.length + 1 : k ? s ? 1 : 2 : 0, key = __decoratorStrings[k + 5];
+  var initializers = k > 3 && (array2[j - 1] = []), extraInitializers = array2[j] || (array2[j] = []);
+  var desc = k && (!p && !s && (target = target.prototype), k < 5 && (k > 3 || !p) && __getOwnPropDesc(k < 4 ? target : { get [name2]() {
+    return __privateGet(this, extra);
+  }, set [name2](x) {
+    return __privateSet(this, extra, x);
+  } }, name2));
+  k ? p && k < 4 && __name(extra, (k > 2 ? "set " : k > 1 ? "get " : "") + name2) : __name(target, name2);
+  for (var i = decorators.length - 1; i >= 0; i--) {
+    ctx = __decoratorContext(k, name2, done = {}, array2[3], extraInitializers);
+    if (k) {
+      ctx.static = s, ctx.private = p, access = ctx.access = { has: p ? (x) => __privateIn(target, x) : (x) => name2 in x };
+      if (k ^ 3) access.get = p ? (x) => (k ^ 1 ? __privateGet : __privateMethod)(x, target, k ^ 4 ? extra : desc.get) : (x) => x[name2];
+      if (k > 2) access.set = p ? (x, y) => __privateSet(x, target, y, k ^ 4 ? extra : desc.set) : (x, y) => x[name2] = y;
+    }
+    it = (0, decorators[i])(k ? k < 4 ? p ? extra : desc[key] : k > 4 ? void 0 : { get: desc.get, set: desc.set } : target, ctx), done._ = 1;
+    if (k ^ 4 || it === void 0) __expectFn(it) && (k > 4 ? initializers.unshift(it) : k ? p ? extra = it : desc[key] = it : target = it);
+    else if (typeof it !== "object" || it === null) __typeError("Object expected");
+    else __expectFn(fn = it.get) && (desc.get = fn), __expectFn(fn = it.set) && (desc.set = fn), __expectFn(fn = it.init) && initializers.unshift(fn);
+  }
+  return k || __decoratorMetadata(array2, target), desc && __defProp(target, name2, desc), p ? k ^ 4 ? extra : desc : target;
+};
+var __accessCheck = (obj, member, msg) => member.has(obj) || __typeError("Cannot " + msg);
+var __privateIn = (member, obj) => Object(obj) !== obj ? __typeError('Cannot use the "in" operator on this value') : member.has(obj);
+var __privateGet = (obj, member, getter) => (__accessCheck(obj, member, "read from private field"), getter ? getter.call(obj) : member.get(obj));
+var __privateSet = (obj, member, value, setter) => (__accessCheck(obj, member, "write to private field"), setter ? setter.call(obj, value) : member.set(obj, value), value);
+var __privateMethod = (obj, member, method) => (__accessCheck(obj, member, "access private method"), method);
 
-// src/index.ts
-import Schema from "@deepseek-ai/schemastery";
-import { createScope, scopeOf } from "@deepseek-ai/dsh-scope";
-import { readOrchestrationDocument } from "dsh-enpoi-contracts";
+// src/locales.ts
+function hostLocale(env = process.env) {
+  const tag = env.DSH_LOCALE ?? env.LC_ALL ?? env.LC_MESSAGES ?? env.LANG ?? "";
+  return /^zh\b/i.test(tag.replaceAll("_", "-")) ? "zh" : "en";
+}
+function localeFromPreference(preference, env = process.env) {
+  if (typeof preference !== "string" || preference === "") return hostLocale(env);
+  return /^zh\b/i.test(preference.replaceAll("_", "-")) ? "zh" : "en";
+}
+function toolGroupText(locale, id, field, fallback) {
+  const key = `group.${id}.${field}`;
+  const value = (locale === "zh" ? zh : en)[key];
+  return value ?? fallback;
+}
+var zh, en;
+var init_locales = __esm({
+  "src/locales.ts"() {
+    "use strict";
+    zh = {
+      "group.core.label": "\u6838\u5FC3",
+      "group.core.purpose": "\u65E5\u5E38\u5B9E\u73B0\u6240\u9700\u7684\u5DE5\u5177\u9762",
+      "group.goals.label": "\u76EE\u6807",
+      "group.goals.purpose": "\u521B\u5EFA\u3001\u8BFB\u53D6\u5E76\u66F4\u65B0\u4F1A\u8BDD\u76EE\u6807",
+      "group.plan.label": "\u8BA1\u5212\u6A21\u5F0F",
+      "group.plan.purpose": "\u63D0\u4EA4\u5B9E\u73B0\u8BA1\u5212\u4EE5\u4F9B\u5BA1\u6279",
+      "group.councils.label": "\u59D4\u5458\u4F1A",
+      "group.councils.purpose": "oracle \u8BC4\u5BA1\u3001\u5706\u684C\u8FA9\u8BBA\u4E0E chorus \u5934\u8111\u98CE\u66B4",
+      "group.jobs.label": "\u540E\u53F0\u4EFB\u52A1",
+      "group.jobs.purpose": "\u5217\u51FA\u3001\u8BFB\u53D6\u5E76\u505C\u6B62\u540E\u53F0 shell \u4EFB\u52A1",
+      "group.workflow.label": "\u5DE5\u4F5C\u6D41",
+      "group.workflow.purpose": "\u8FD0\u884C\u786E\u5B9A\u6027\u7684 workflow \u4E0E ralph \u7A0B\u5E8F",
+      "group.reporting.label": "\u62A5\u544A",
+      "group.reporting.purpose": "\u5FEB\u901F\u7684\u7ED3\u6784\u5316\u8FDB\u5EA6\u62A5\u544A",
+      "group.whiteboard.label": "\u767D\u677F",
+      "group.whiteboard.purpose": "\u56FA\u5B9A\u3001\u8BFB\u53D6\u5E76\u9057\u5FD8\u6301\u4E45\u767D\u677F\u7B14\u8BB0",
+      "group.memory.label": "\u8BB0\u5FC6",
+      "group.memory.purpose": "\u4FDD\u5B58\u3001\u641C\u7D22\u3001\u786E\u8BA4\u5E76\u64A4\u56DE\u6301\u4E45\u9879\u76EE\u4E8B\u5B9E",
+      "group.recall.label": "\u56DE\u6EAF",
+      "group.recall.purpose": "\u641C\u7D22\u5E76\u8BFB\u53D6\u672C\u4F1A\u8BDD\u53CA\u5176\u4ED6\u4F1A\u8BDD\u7684\u65E9\u671F\u6D88\u606F",
+      "group.peer.label": "\u5BF9\u7B49\u4E92\u8054",
+      "group.peer.purpose": "\u8DE8\u8BBE\u5907\u5BF9\u7B49\u4F1A\u8BDD\uFF1A\u72B6\u6001\u3001\u6A21\u578B\u3001\u5207\u6362\u3001\u63D0\u95EE\u3001\u56DE\u7B54\u3001\u53D6\u6D88",
+      "group.debug.label": "\u8C03\u8BD5\u4E0E\u53EF\u89C2\u6D4B\u6027",
+      "group.debug.purpose": "\u4F1A\u8BDD\u65E5\u5FD7\u3001\u4E8B\u4EF6\u8F68\u8FF9\u4E0E\u8BCA\u65AD\u68C0\u67E5",
+      "group.creator.label": "\u521B\u5EFA\u8005\uFF08harness \u7F16\u5199\uFF09",
+      "group.creator.purpose": "\u68C0\u67E5\u5E76\u7BA1\u7406 harness \u63D2\u4EF6\u7EC4\u5408"
+    };
+    en = {
+      "group.core.label": "Core",
+      "group.core.purpose": "the everyday implementation surface",
+      "group.goals.label": "Goals",
+      "group.goals.purpose": "create, read, and update the session goal",
+      "group.plan.label": "Plan mode",
+      "group.plan.purpose": "submit an implementation plan for approval",
+      "group.councils.label": "Councils",
+      "group.councils.purpose": "oracle review, roundtable debate, and chorus brainstorming",
+      "group.jobs.label": "Jobs",
+      "group.jobs.purpose": "list, read, and stop background shell jobs",
+      "group.workflow.label": "Workflows",
+      "group.workflow.purpose": "run deterministic workflow and ralph programs",
+      "group.reporting.label": "Reporting",
+      "group.reporting.purpose": "fast structured progress reports",
+      "group.whiteboard.label": "Whiteboard",
+      "group.whiteboard.purpose": "pin, read, and forget durable board notes",
+      "group.memory.label": "Memory",
+      "group.memory.purpose": "save, search, confirm, and rescind durable project facts",
+      "group.recall.label": "Recall",
+      "group.recall.purpose": "search and read earlier messages of this and other sessions",
+      "group.peer.label": "Peer interconnect",
+      "group.peer.purpose": "cross-device peer sessions: status, models, switch, ask, answer, cancel",
+      "group.debug.label": "Debug & observability",
+      "group.debug.purpose": "session log, event trace, and diagnostics inspection",
+      "group.creator.label": "Creator (harness authoring)",
+      "group.creator.purpose": "inspect and manage the harness plugin composition"
+    };
+  }
+});
 
 // src/catalog.ts
-var SHIPPED_TOOL_GROUPS = Object.freeze([
-  {
-    id: "core",
-    label: "Core",
-    purpose: "the everyday implementation surface",
-    mode: "static",
-    preAttach: [],
-    enabled: true,
-    members: [
-      "ask_user_question",
-      "bash",
-      "edit",
-      "glob",
-      "grep",
-      "read",
-      "read_image",
-      "skill",
-      "subagent",
-      "todo_write",
-      "web_search",
-      "write",
-      "present"
-    ]
-  },
-  {
-    id: "goals",
-    label: "Goals",
-    purpose: "create, read, and update the session goal",
-    mode: "static",
-    preAttach: [],
-    enabled: true,
-    members: ["create_goal", "get_goal", "update_goal"]
-  },
-  {
-    id: "plan",
-    label: "Plan mode",
-    purpose: "submit an implementation plan for approval",
-    mode: "static",
-    preAttach: [],
-    enabled: true,
-    members: ["exit_plan_mode"]
-  },
-  {
-    id: "councils",
-    label: "Councils",
-    purpose: "oracle review, roundtable debate, and chorus brainstorming",
-    mode: "static",
-    preAttach: [],
-    enabled: true,
-    members: ["chorus", "council_list", "council_register", "oracle_review", "request_evidence", "roundtable"]
-  },
-  {
-    id: "jobs",
-    label: "Jobs",
-    purpose: "list, read, and stop background shell jobs",
-    mode: "static",
-    preAttach: [],
-    enabled: true,
-    members: ["job_kill", "job_list", "job_output"]
-  },
-  {
-    id: "workflow",
-    label: "Workflows",
-    purpose: "run deterministic workflow and ralph programs",
-    mode: "static",
-    preAttach: [],
-    enabled: true,
-    members: ["ralph", "workflow"]
-  },
-  {
-    id: "reporting",
-    label: "Reporting",
-    purpose: "fast structured progress reports",
-    mode: "static",
-    preAttach: [],
-    enabled: true,
-    members: ["fast_report"]
-  },
-  {
-    id: "whiteboard",
-    label: "Whiteboard",
-    purpose: "pin, read, and forget durable board notes",
-    mode: "static",
-    preAttach: [],
-    enabled: true,
-    members: ["whiteboard_forget", "whiteboard_pin", "whiteboard_read", "whiteboard_unpin", "whiteboard_write"]
-  },
-  {
-    id: "memory",
-    label: "Memory",
-    purpose: "save, search, confirm, and rescind durable project facts",
-    mode: "static",
-    preAttach: [],
-    enabled: true,
-    members: ["memory_confirm", "memory_rescind", "memory_save", "memory_search"]
-  },
-  {
-    id: "peer",
-    label: "Peer interconnect",
-    purpose: "cross-device peer sessions: status, ask, answer, cancel",
-    mode: "on-demand",
-    preAttach: [],
-    enabled: true,
-    members: ["peer_status", "peer_ask", "peer_asks", "peer_answer", "peer_cancel"]
-  },
-  {
-    id: "debug",
-    label: "Debug & observability",
-    purpose: "session log, event trace, and diagnostics inspection",
-    mode: "on-demand",
-    // Every main-agent seat pre-attaches the debug group. The Creator and the
-    // council broker advertise self-diagnosis in their personas; orchestrator
-    // and sysadmin carry the same read-only diagnostics surface. An operator
-    // seat override in the document still wins.
-    preAttach: ["orchestrator", "sysadmin", "creator", "broker"],
-    enabled: true,
-    members: [
-      "diagnostics_report",
-      "session_debug",
-      "session_event_read",
-      "session_event_search",
-      "session_event_trace",
-      "session_search",
-      "session_trace"
-    ]
-  },
-  {
-    id: "creator",
-    label: "Creator (harness authoring)",
-    purpose: "inspect and manage the harness plugin composition",
-    mode: "on-demand",
-    // Only the Creator seat pre-attaches, and only the Creator seat can see or
-    // attach the group at all (`seats`): harness authoring is its specialty, so
-    // orchestrator and sysadmin never SEE the tools — the group's deny filter
-    // removes them from the advertised surface and this group is absent from
-    // their menu and meta-tool listing (the seat guard in `enpoi-capabilities`
-    // stays as the execution backstop). This is a deliberate break of the
-    // byte-identical main-agent tool block: a cross-agent switch rebuilds the
-    // provider's prompt prefix once; turns within one seat keep the prefix.
-    preAttach: ["creator"],
-    seats: ["creator"],
-    enabled: true,
-    members: ["cordis_inspect_list", "cordis_inspect_query", "plugin_manager"]
-  }
-]);
-var GROUP_ORDER = SHIPPED_TOOL_GROUPS.map((group) => group.id);
 function asRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
@@ -167,17 +143,112 @@ function asStringList(value) {
   }
   return [...seen];
 }
-function resolveToolGroups(document) {
+function asMode(value) {
+  return value === "static" || value === "on-demand" ? value : void 0;
+}
+function migrateOperatorMembers(groupId, members2, options) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const member of members2) {
+    const mapped = RETIRED_MEMBER_ALIASES[member] ?? member;
+    if (mapped !== member) {
+      const key = `${groupId}\0${member}`;
+      if (!migratedMemberWarnings.has(key)) {
+        migratedMemberWarnings.add(key);
+        options.warn?.(`tool group "${groupId}": migrated retired tool "${member}" to "${mapped}" (the merged tool surface registers one cordis_inspect)`);
+      }
+    }
+    if (!seen.has(mapped)) {
+      seen.add(mapped);
+      out.push(mapped);
+    }
+  }
+  return out;
+}
+function validateMembers(groupId, members2, options) {
+  const roster = options.roster;
+  if (roster === void 0 || roster.size === 0) return [...members2];
+  const kept = [];
+  for (const member of members2) {
+    if (roster.has(member)) kept.push(member);
+    else options.warn?.(`tool group "${groupId}": dropping unknown tool "${member}" (not in the live tool registry roster)`);
+  }
+  return kept;
+}
+function resolveSeats(record2, fallback) {
+  if (record2 === void 0 || !("seats" in record2)) return fallback;
+  const seats = asStringList(record2["seats"]);
+  if (seats === void 0) return fallback;
+  return seats.length === 0 ? void 0 : seats;
+}
+function warnMalformed(record2, groupId, options) {
+  if ("members" in record2 && asStringList(record2["members"]) === void 0) {
+    options.warn?.(`tool group "${groupId}": ignoring malformed members (must be a string list)`);
+  }
+  if ("mode" in record2 && asMode(record2["mode"]) === void 0) {
+    options.warn?.(`tool group "${groupId}": ignoring malformed mode (must be "static" or "on-demand")`);
+  }
+  if ("seats" in record2 && asStringList(record2["seats"]) === void 0) {
+    options.warn?.(`tool group "${groupId}": ignoring malformed seats (must be a string list)`);
+  }
+  if ("enabled" in record2 && typeof record2["enabled"] !== "boolean") {
+    options.warn?.(`tool group "${groupId}": ignoring malformed enabled (must be a boolean)`);
+  }
+}
+function resolveToolGroups(document, options = {}) {
   const doc = asRecord(document);
   const toolGroups = asRecord(doc?.["toolGroups"]);
   const groupOverrides = asRecord(toolGroups?.["groups"]);
+  const locale = options.locale ?? "en";
   const groups = SHIPPED_TOOL_GROUPS.map((group) => {
     const override = asRecord(groupOverrides?.[group.id]);
+    if (override !== void 0) warnMalformed(override, group.id, options);
+    const declaredMembers = asStringList(override?.["members"]);
+    const members2 = declaredMembers === void 0 ? void 0 : migrateOperatorMembers(group.id, declaredMembers, options);
+    const mode = asMode(override?.["mode"]) ?? group.mode;
+    const seats2 = resolveSeats(override, group.seats);
     return {
-      ...group,
+      id: group.id,
+      label: toolGroupText(locale, group.id, "label", group.label),
+      purpose: toolGroupText(locale, group.id, "purpose", group.purpose),
+      members: members2 === void 0 ? group.members : validateMembers(group.id, members2, options),
+      mode,
+      preAttach: group.preAttach,
+      ...seats2 === void 0 ? {} : { seats: seats2 },
       enabled: typeof override?.["enabled"] === "boolean" ? override["enabled"] : group.enabled
     };
   });
+  const shippedIds = new Set(SHIPPED_TOOL_GROUPS.map((group) => group.id));
+  const customIds = Object.keys(groupOverrides ?? {}).filter((id) => id.length > 0 && !shippedIds.has(id)).sort((left, right) => left.localeCompare(right));
+  for (const id of customIds) {
+    const record2 = asRecord(groupOverrides?.[id]);
+    if (record2 === void 0) {
+      options.warn?.(`tool group "${id}": ignored (its definition must be a record)`);
+      continue;
+    }
+    const declared = asStringList(record2["members"]);
+    if (declared === void 0 || declared.length === 0) {
+      options.warn?.(`tool group "${id}": ignored (members must be a non-empty string list)`);
+      continue;
+    }
+    const members2 = validateMembers(id, migrateOperatorMembers(id, declared, options), options);
+    if (members2.length === 0) {
+      options.warn?.(`tool group "${id}": ignored (no declared member is in the live tool registry roster)`);
+      continue;
+    }
+    warnMalformed(record2, id, options);
+    const seats2 = resolveSeats(record2, void 0);
+    groups.push({
+      id,
+      label: typeof record2["label"] === "string" && record2["label"].length > 0 ? record2["label"] : id,
+      purpose: typeof record2["purpose"] === "string" && record2["purpose"].length > 0 ? record2["purpose"] : "operator-defined group",
+      members: members2,
+      mode: asMode(record2["mode"]) ?? "on-demand",
+      preAttach: [],
+      ...seats2 === void 0 ? {} : { seats: seats2 },
+      enabled: typeof record2["enabled"] === "boolean" ? record2["enabled"] : true
+    });
+  }
   const byId = new Map(groups.map((group) => [group.id, group]));
   const seats = /* @__PURE__ */ new Map();
   const seatOverrides = asRecord(toolGroups?.["seats"]);
@@ -201,6 +272,28 @@ function groupVisibleTo(group, seat) {
   if (group.seats === void 0) return true;
   return seat !== void 0 && group.seats.includes(seat);
 }
+function toolGroupRows(catalog, attached, seat) {
+  return catalog.groups.filter((group) => group.mode === "on-demand" && group.enabled && groupVisibleTo(group, seat)).map((group) => ({
+    id: group.id,
+    label: group.label,
+    purpose: group.purpose,
+    mode: group.mode,
+    enabled: group.enabled,
+    attached: attached.includes(group.id),
+    members: [...group.members]
+  }));
+}
+function toolGroupCatalogRows(catalog, attached, seat) {
+  return catalog.groups.filter((group) => groupVisibleTo(group, seat)).map((group) => ({
+    id: group.id,
+    label: group.label,
+    purpose: group.purpose,
+    mode: group.mode,
+    enabled: group.enabled,
+    attached: group.mode === "on-demand" && attached.includes(group.id),
+    members: [...group.members]
+  }));
+}
 function sortGroupIds(ids) {
   return [...new Set(ids)].sort((left, right) => {
     const leftIndex = GROUP_ORDER.indexOf(left);
@@ -211,11 +304,6 @@ function sortGroupIds(ids) {
     return left.localeCompare(right);
   });
 }
-var COUNCIL_LABEL_SEATS = Object.freeze([
-  [/^council chair:/i, "chair"],
-  [/^council referee:/i, "referee"],
-  [/^council broker:/i, "broker"]
-]);
 function seatOfDescriptorLabel(label) {
   if (typeof label !== "string") return void 0;
   const trimmed = label.trim();
@@ -227,7 +315,6 @@ function seatOfDescriptorLabel(label) {
   }
   return void 0;
 }
-var RESERVED_PRESENTATION_NAMES = /* @__PURE__ */ new Set(["run_code"]);
 function denyNames(catalog, attached) {
   const denied = [];
   const seen = /* @__PURE__ */ new Set();
@@ -268,7 +355,12 @@ function renderMenuText(catalog, attached, pending = [], seat) {
   const pendingSet = new Set(pending);
   const lines = [];
   for (const group of catalog.groups) {
-    if (group.mode !== "on-demand" || !group.enabled || !groupVisibleTo(group, seat)) continue;
+    if (group.mode !== "on-demand" || !group.enabled) continue;
+    if (!groupVisibleTo(group, seat)) {
+      const owner = (group.seats ?? []).map((seatId) => seatId.charAt(0).toUpperCase() + seatId.slice(1)).join("/");
+      lines.push(`- ${group.id} \u2014 ${owner}-seat-only family (${String(group.members.length)} tools)`);
+      continue;
+    }
     const state = pendingSet.has(group.id) ? "attached \u2014 applies from the next turn" : attached.has(group.id) ? "attached" : "not attached";
     lines.push(`- ${group.id} \u2014 ${group.purpose} (${String(group.members.length)} tools, ${state})`);
   }
@@ -278,6 +370,325 @@ function renderMenuText(catalog, attached, pending = [], seat) {
     ...lines
   ].join("\n");
 }
+var SHIPPED_TOOL_GROUPS, GROUP_ORDER, RETIRED_MEMBER_ALIASES, migratedMemberWarnings, COUNCIL_LABEL_SEATS, RESERVED_PRESENTATION_NAMES;
+var init_catalog = __esm({
+  "src/catalog.ts"() {
+    "use strict";
+    init_locales();
+    SHIPPED_TOOL_GROUPS = Object.freeze([
+      {
+        id: "core",
+        label: "Core",
+        purpose: "the everyday implementation surface",
+        mode: "static",
+        preAttach: [],
+        enabled: true,
+        members: [
+          "ask_user_question",
+          "bash",
+          "edit",
+          "glob",
+          "grep",
+          "read",
+          "read_image",
+          "skill",
+          "subagent",
+          "todo_write",
+          "web_search",
+          "write",
+          "present"
+        ]
+      },
+      {
+        id: "goals",
+        label: "Goals",
+        purpose: "create, read, and update the session goal",
+        mode: "static",
+        preAttach: [],
+        enabled: true,
+        members: ["create_goal", "get_goal", "update_goal"]
+      },
+      {
+        id: "plan",
+        label: "Plan mode",
+        purpose: "submit an implementation plan for approval",
+        mode: "static",
+        preAttach: [],
+        enabled: true,
+        members: ["exit_plan_mode"]
+      },
+      {
+        id: "councils",
+        label: "Councils",
+        purpose: "oracle review, roundtable debate, and chorus brainstorming",
+        mode: "static",
+        preAttach: [],
+        enabled: true,
+        members: ["chorus", "council_list", "council_register", "oracle_review", "request_evidence", "roundtable"]
+      },
+      {
+        id: "jobs",
+        label: "Jobs",
+        purpose: "list, read, and stop background shell jobs",
+        mode: "static",
+        preAttach: [],
+        enabled: true,
+        members: ["job_kill", "job_list", "job_output"]
+      },
+      {
+        id: "workflow",
+        label: "Workflows",
+        purpose: "run deterministic workflow and ralph programs",
+        mode: "static",
+        preAttach: [],
+        enabled: true,
+        members: ["ralph", "workflow"]
+      },
+      {
+        id: "reporting",
+        label: "Reporting",
+        purpose: "fast structured progress reports",
+        mode: "static",
+        preAttach: [],
+        enabled: true,
+        members: ["fast_report"]
+      },
+      {
+        id: "whiteboard",
+        label: "Whiteboard",
+        purpose: "pin, read, and forget durable board notes",
+        mode: "static",
+        preAttach: [],
+        enabled: true,
+        members: ["whiteboard_forget", "whiteboard_pin", "whiteboard_read", "whiteboard_unpin", "whiteboard_write"]
+      },
+      {
+        id: "memory",
+        label: "Memory",
+        purpose: "save, search, confirm, and rescind durable project facts",
+        mode: "static",
+        preAttach: [],
+        enabled: true,
+        members: ["memory_confirm", "memory_rescind", "memory_save", "memory_search"]
+      },
+      {
+        // Recall stays static and enabled for EVERY seat: the harness promoted
+        // session_event_search/read and session_search into an always-available
+        // family, so a truncated context is never a dead end. The compaction
+        // instruction and the persona both rely on these tools being callable
+        // without an attach step.
+        id: "recall",
+        label: "Recall",
+        purpose: "search and read earlier messages of this and other sessions",
+        mode: "static",
+        preAttach: [],
+        enabled: true,
+        members: ["session_event_read", "session_event_search", "session_search"]
+      },
+      {
+        id: "peer",
+        label: "Peer interconnect",
+        purpose: "cross-device peer sessions: status, models, switch, ask, answer, cancel",
+        mode: "on-demand",
+        preAttach: [],
+        enabled: true,
+        // Every tool enpoi-peer-bridge registers belongs here, INCLUDING the
+        // read-only `peer_sessions` discovery listing: an ungrouped registration
+        // would stay presented after `detach peer`, so the family could never be
+        // hidden as a whole. The bridge's registration names are pinned against
+        // this list by tests/tool-groups.spec.ts (read from its source keylessly).
+        members: ["peer_status", "peer_sessions", "peer_models", "peer_switch_model", "peer_ask", "peer_asks", "peer_answer", "peer_cancel"]
+      },
+      {
+        id: "debug",
+        label: "Debug & observability",
+        purpose: "session log, event trace, and diagnostics inspection",
+        mode: "on-demand",
+        // Nothing pre-attaches by default: a fresh session starts with every
+        // on-demand family detached and the menu names it as attachable. The
+        // personas advertise self-diagnosis, so a seat attaches the group through
+        // the `tool_groups` meta-tool when it needs the diagnostics surface. An
+        // operator seat override in the document still wins.
+        preAttach: [],
+        enabled: true,
+        members: [
+          "diagnostics_report",
+          "session_debug",
+          "session_event_trace",
+          "session_trace"
+        ]
+      },
+      {
+        id: "creator",
+        label: "Creator (harness authoring)",
+        purpose: "inspect and manage the harness plugin composition",
+        mode: "on-demand",
+        // The Creator seat starts with its authoring trio attached; every other
+        // seat would not even see the group (`seats`). Harness authoring is the
+        // creator's specialty, so orchestrator and sysadmin never SEE the tools —
+        // the group's deny filter removes them from the advertised surface and
+        // their menu carries a seat-only notice instead of an attach state (the
+        // meta-tool listing omits it; the seat guard in `enpoi-capabilities` stays
+        // as the execution backstop). The per-seat menu line is a deliberate
+        // prompt-prefix difference: a cross-agent switch rebuilds the provider's
+        // prefix once; turns within one seat keep the prefix.
+        preAttach: ["creator"],
+        seats: ["creator"],
+        enabled: true,
+        members: ["cordis_inspect", "plugin_manager"]
+      }
+    ]);
+    GROUP_ORDER = SHIPPED_TOOL_GROUPS.map((group) => group.id);
+    RETIRED_MEMBER_ALIASES = Object.freeze({
+      cordis_inspect_list: "cordis_inspect",
+      cordis_inspect_query: "cordis_inspect"
+    });
+    migratedMemberWarnings = /* @__PURE__ */ new Set();
+    COUNCIL_LABEL_SEATS = Object.freeze([
+      [/^council chair:/i, "chair"],
+      [/^council referee:/i, "referee"],
+      [/^council broker:/i, "broker"]
+    ]);
+    RESERVED_PRESENTATION_NAMES = /* @__PURE__ */ new Set(["run_code"]);
+  }
+});
+
+// src/control-root.ts
+import { Context } from "@deepseek-ai/cordis";
+function toolGroupControlRoot(ctx) {
+  return ctx[Context.root] ?? ctx;
+}
+var init_control_root = __esm({
+  "src/control-root.ts"() {
+    "use strict";
+  }
+});
+
+// src/remote.ts
+var remote_exports = {};
+__export(remote_exports, {
+  ToolGroupsRemoteService: () => ToolGroupsRemoteService,
+  mountToolGroupsRemote: () => mountToolGroupsRemote
+});
+import { brandString } from "@deepseek-ai/dsh-brand";
+import { Remote, RemoteError, TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
+import {
+  readOrchestrationDocument,
+  readSettingsDocument
+} from "dsh-enpoi-contracts";
+function seatOfAgent(agent) {
+  try {
+    const events = agent.session.ownEvents?.() ?? [];
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (event?.type !== "subagent/descriptor") continue;
+      const label = typeof event.data?.label === "string" ? event.data.label : void 0;
+      return seatOfDescriptorLabel(label) ?? (typeof agent.session.header.agentPreset === "string" ? agent.session.header.agentPreset : "orchestrator");
+    }
+  } catch {
+  }
+  return typeof agent.session.header.agentPreset === "string" ? agent.session.header.agentPreset : "orchestrator";
+}
+function mountToolGroupsRemote(ctx) {
+  const root = toolGroupControlRoot(ctx);
+  if (mountedRoots.has(root) || ctx.get("typert") === void 0) return;
+  mountedRoots.add(root);
+  ctx.plugin(ToolGroupsRemoteService);
+}
+var mountedRoots, _set_dec, _list_dec, _a3, _init, ToolGroupsRemoteService;
+var init_remote = __esm({
+  "src/remote.ts"() {
+    "use strict";
+    init_catalog();
+    init_control_root();
+    init_locales();
+    mountedRoots = /* @__PURE__ */ new WeakSet();
+    ToolGroupsRemoteService = class extends (_a3 = TypertRemoteService, _list_dec = [Remote("list")], _set_dec = [Remote("set")], _a3) {
+      /**
+       * @param ctx - Host root context (agents, settings, projections, and the control registry root).
+       */
+      constructor(ctx) {
+        super(ctx, "toolGroupsRemote", { namespace: "toolGroups" });
+        __runInitializers(_init, 5, this);
+      }
+      list(request) {
+        const agent = this.agentOf(request.sessionId);
+        const groups = this.catalog();
+        const seat = seatOfAgent(agent);
+        const attached = this.attachedOf(agent, groups, seat);
+        return {
+          attached: [...attached],
+          groups: toolGroupCatalogRows(groups, attached, seat)
+        };
+      }
+      async set(request) {
+        const agent = this.agentOf(request.sessionId);
+        const handler = this.handlerFor(agent);
+        if (handler === void 0) {
+          throw new RemoteError(
+            "tool-groups/unavailable",
+            `no tool-group control handler is mounted for session "${request.sessionId}"`,
+            { sessionId: request.sessionId, reason: "no-seat-handler" }
+          );
+        }
+        const applied = await handler(agent, {
+          ...request.attach === void 0 ? {} : { attach: request.attach },
+          ...request.detach === void 0 ? {} : { detach: request.detach }
+        });
+        if (applied === void 0) {
+          throw new RemoteError(
+            "tool-groups/unavailable",
+            `tool-group control returned no applied set for session "${request.sessionId}"`,
+            { sessionId: request.sessionId, reason: "no-applied-set" }
+          );
+        }
+        return { attached: [...applied.attached] };
+      }
+      agentOf(sessionId) {
+        const agent = this.ctx.get("agents")?.get(brandString(sessionId));
+        if (agent === void 0) {
+          throw new RemoteError("tool-groups/not-found", `session "${sessionId}" is not live`, { sessionId });
+        }
+        return agent;
+      }
+      catalog() {
+        const settings = this.ctx.get("settings");
+        const preference = readSettingsDocument(settings, "locale")?.["preference"];
+        return resolveToolGroups(readOrchestrationDocument(settings), {
+          locale: localeFromPreference(preference)
+        });
+      }
+      attachedOf(agent, groups, seat) {
+        const projections = this.ctx.get("sessionProjections");
+        try {
+          return projections?.stateOf(agent.session, "toolGroups")?.attached ?? preAttachFor(groups, seat);
+        } catch {
+          return preAttachFor(groups, seat);
+        }
+      }
+      /** The process-global handler registered under this Host root for the Agent's preset. */
+      handlerFor(agent) {
+        const registry2 = globalThis[Symbol.for("dsh.enpoi.toolGroupControl")];
+        const root = toolGroupControlRoot(this.ctx);
+        const preset = typeof agent.session.header.agentPreset === "string" ? agent.session.header.agentPreset : "orchestrator";
+        return registry2?.get(root)?.get(preset);
+      }
+    };
+    _init = __decoratorStart(_a3);
+    __decorateElement(_init, 1, "list", _list_dec, ToolGroupsRemoteService);
+    __decorateElement(_init, 1, "set", _set_dec, ToolGroupsRemoteService);
+    __decoratorMetadata(_init, ToolGroupsRemoteService);
+  }
+});
+
+// src/index.ts
+init_catalog();
+init_control_root();
+init_locales();
+import Schema from "@deepseek-ai/schemastery";
+import { createScope, scopeOf } from "@deepseek-ai/dsh-scope";
+import { listRoleRegistry } from "@deepseek-ai/dsh-tool-subagent";
+import { readOrchestrationDocument as readOrchestrationDocument2, readSettingsDocument as readSettingsDocument2 } from "dsh-enpoi-contracts";
 
 // ../../node_modules/zod/v4/classic/external.js
 var external_exports = {};
@@ -1440,8 +1851,8 @@ function explicitlyAborted(x, startIndex = 0) {
 }
 function prefixIssues(path, issues) {
   return issues.map((iss) => {
-    var _a3;
-    (_a3 = iss).path ?? (_a3.path = []);
+    var _a4;
+    (_a4 = iss).path ?? (_a4.path = []);
     iss.path.unshift(path);
     return iss;
   });
@@ -1450,17 +1861,17 @@ function unwrapMessage(message) {
   return typeof message === "string" ? message : message?.message;
 }
 function attachSchema(issues, start, inst) {
-  var _a3;
+  var _a4;
   for (let i = start; i < issues.length; i++) {
-    (_a3 = issues[i]).schema ?? (_a3.schema = inst);
+    (_a4 = issues[i]).schema ?? (_a4.schema = inst);
   }
 }
 function finalizeIssue(iss, ctx, config2) {
-  var _a3;
+  var _a4;
   const traits = iss.inst?._zod?.traits;
   if (traits?.has("$ZodType")) {
     if (traits.has("$ZodCheck"))
-      (_a3 = iss).schema ?? (_a3.schema = iss.inst);
+      (_a4 = iss).schema ?? (_a4.schema = iss.inst);
     else
       iss.schema = iss.inst;
   }
@@ -1941,7 +2352,7 @@ function formatError(error62, mapper = (issue2) => issue2.message) {
 function treeifyError(error62, mapper = (issue2) => issue2.message) {
   const result = { errors: [] };
   const processError = (error63, path = []) => {
-    var _a3;
+    var _a4;
     for (const issue2 of error63.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
         issue2.errors.map((issues) => processError({ issues }, [...path, ...issue2.path]));
@@ -1973,7 +2384,7 @@ function treeifyError(error62, mapper = (issue2) => issue2.message) {
             curr = curr.properties[el];
           } else {
             curr.items ?? (curr.items = []);
-            (_a3 = curr.items)[el] ?? (_a3[el] = { errors: [] });
+            (_a4 = curr.items)[el] ?? (_a4[el] = { errors: [] });
             curr = curr.items[el];
           }
           if (terminal) {
@@ -2350,10 +2761,10 @@ var sha512_base64url = /* @__PURE__ */ fixedBase64url(86);
 
 // ../../node_modules/zod/v4/core/checks.js
 var $ZodCheck = /* @__PURE__ */ $constructor("$ZodCheck", (inst, def) => {
-  var _a3;
+  var _a4;
   inst._zod ?? (inst._zod = {});
   inst._zod.def = def;
-  (_a3 = inst._zod).onattach ?? (_a3.onattach = []);
+  (_a4 = inst._zod).onattach ?? (_a4.onattach = []);
 });
 var _whenHasSize = (payload) => {
   const val = payload.value;
@@ -2526,9 +2937,9 @@ var $ZodCheckBigIntFormat = /* @__PURE__ */ $constructor("$ZodCheckBigIntFormat"
   };
 });
 var $ZodCheckMaxSize = /* @__PURE__ */ $constructor("$ZodCheckMaxSize", (inst, def) => {
-  var _a3;
+  var _a4;
   $ZodCheck.init(inst, def);
-  (_a3 = inst._zod.def).when ?? (_a3.when = _whenHasSize);
+  (_a4 = inst._zod.def).when ?? (_a4.when = _whenHasSize);
   inst._zod.check = (payload) => {
     const input2 = payload.value;
     const size = input2.size;
@@ -2546,9 +2957,9 @@ var $ZodCheckMaxSize = /* @__PURE__ */ $constructor("$ZodCheckMaxSize", (inst, d
   };
 });
 var $ZodCheckMinSize = /* @__PURE__ */ $constructor("$ZodCheckMinSize", (inst, def) => {
-  var _a3;
+  var _a4;
   $ZodCheck.init(inst, def);
-  (_a3 = inst._zod.def).when ?? (_a3.when = _whenHasSize);
+  (_a4 = inst._zod.def).when ?? (_a4.when = _whenHasSize);
   inst._zod.check = (payload) => {
     const input2 = payload.value;
     const size = input2.size;
@@ -2566,9 +2977,9 @@ var $ZodCheckMinSize = /* @__PURE__ */ $constructor("$ZodCheckMinSize", (inst, d
   };
 });
 var $ZodCheckSizeEquals = /* @__PURE__ */ $constructor("$ZodCheckSizeEquals", (inst, def) => {
-  var _a3;
+  var _a4;
   $ZodCheck.init(inst, def);
-  (_a3 = inst._zod.def).when ?? (_a3.when = _whenHasSize);
+  (_a4 = inst._zod.def).when ?? (_a4.when = _whenHasSize);
   inst._zod.check = (payload) => {
     const input2 = payload.value;
     const size = input2.size;
@@ -2587,9 +2998,9 @@ var $ZodCheckSizeEquals = /* @__PURE__ */ $constructor("$ZodCheckSizeEquals", (i
   };
 });
 var $ZodCheckMaxLength = /* @__PURE__ */ $constructor("$ZodCheckMaxLength", (inst, def) => {
-  var _a3;
+  var _a4;
   $ZodCheck.init(inst, def);
-  (_a3 = inst._zod.def).when ?? (_a3.when = _whenHasLength);
+  (_a4 = inst._zod.def).when ?? (_a4.when = _whenHasLength);
   inst._zod.check = (payload) => {
     const input2 = payload.value;
     const units = input2.length;
@@ -2609,9 +3020,9 @@ var $ZodCheckMaxLength = /* @__PURE__ */ $constructor("$ZodCheckMaxLength", (ins
   };
 });
 var $ZodCheckMinLength = /* @__PURE__ */ $constructor("$ZodCheckMinLength", (inst, def) => {
-  var _a3;
+  var _a4;
   $ZodCheck.init(inst, def);
-  (_a3 = inst._zod.def).when ?? (_a3.when = _whenHasLength);
+  (_a4 = inst._zod.def).when ?? (_a4.when = _whenHasLength);
   inst._zod.check = (payload) => {
     const input2 = payload.value;
     const units = input2.length;
@@ -2631,9 +3042,9 @@ var $ZodCheckMinLength = /* @__PURE__ */ $constructor("$ZodCheckMinLength", (ins
   };
 });
 var $ZodCheckLengthEquals = /* @__PURE__ */ $constructor("$ZodCheckLengthEquals", (inst, def) => {
-  var _a3;
+  var _a4;
   $ZodCheck.init(inst, def);
-  (_a3 = inst._zod.def).when ?? (_a3.when = _whenHasLength);
+  (_a4 = inst._zod.def).when ?? (_a4.when = _whenHasLength);
   inst._zod.check = (payload) => {
     const input2 = payload.value;
     const units = input2.length;
@@ -2654,10 +3065,10 @@ var $ZodCheckLengthEquals = /* @__PURE__ */ $constructor("$ZodCheckLengthEquals"
   };
 });
 var $ZodCheckStringFormat = /* @__PURE__ */ $constructor("$ZodCheckStringFormat", (inst, def) => {
-  var _a3, _b;
+  var _a4, _b;
   $ZodCheck.init(inst, def);
   if (def.pattern)
-    (_a3 = inst._zod).check ?? (_a3.check = (payload) => {
+    (_a4 = inst._zod).check ?? (_a4.check = (payload) => {
       def.pattern.lastIndex = 0;
       if (def.pattern.test(payload.value))
         return;
@@ -2874,7 +3285,7 @@ var version = {
 
 // ../../node_modules/zod/v4/core/schemas.js
 var $ZodType = /* @__PURE__ */ $constructor("$ZodType", (inst, def) => {
-  var _a3;
+  var _a4;
   inst ?? (inst = {});
   inst._zod.def = def;
   inst._zod.bag = inst._zod.bag || {};
@@ -2887,7 +3298,7 @@ var $ZodType = /* @__PURE__ */ $constructor("$ZodType", (inst, def) => {
     }
   }
   if (checks.length === 0) {
-    (_a3 = inst._zod).deferred ?? (_a3.deferred = []);
+    (_a4 = inst._zod).deferred ?? (_a4.deferred = []);
     inst._zod.deferred?.push(() => {
       inst._zod.run = inst._zod.parse;
     });
@@ -5467,8 +5878,8 @@ var memo = {
     return empty;
   },
   guard(inst) {
-    var _a3;
-    (_a3 = inst._zod).deferred ?? (_a3.deferred = []);
+    var _a4;
+    (_a4 = inst._zod).deferred ?? (_a4.deferred = []);
     inst._zod.deferred.push(() => {
       const base = inst._zod.parse;
       const wrapped = (payload, ctx) => {
@@ -5482,12 +5893,12 @@ var memo = {
     });
   },
   attach(inst) {
-    var _a3;
+    var _a4;
     let isRecursiveInst;
     let rechecked = false;
     let lastCtx;
     let lastBucket;
-    (_a3 = inst._zod).deferred ?? (_a3.deferred = []);
+    (_a4 = inst._zod).deferred ?? (_a4.deferred = []);
     inst._zod.deferred.push(() => {
       const base = inst._zod.parse;
       const wrapped = (payload, ctx) => {
@@ -15887,7 +16298,7 @@ function handleUnrepresentable(schema, ctx, json2, params, message) {
   return true;
 }
 function processSchema(schema, ctx, _params = { path: [], schemaPath: [] }) {
-  var _a3;
+  var _a4;
   const def = schema._zod.def;
   const seen = ctx.seen.get(schema);
   if (seen) {
@@ -15937,7 +16348,7 @@ function processSchema(schema, ctx, _params = { path: [], schemaPath: [] }) {
     delete result.schema.default;
   }
   if (ctx.io === "input" && "_prefault" in result.schema)
-    (_a3 = result.schema).default ?? (_a3.default = result.schema._prefault);
+    (_a4 = result.schema).default ?? (_a4.default = result.schema._prefault);
   delete result.schema._prefault;
   const _result = ctx.seen.get(schema);
   return _result.schema;
@@ -19964,6 +20375,7 @@ var toolGroupsProjection = {
 };
 
 // src/index.ts
+init_catalog();
 var name = "enpoi-tool-groups";
 var inject = ["tools", "systemPrompt"];
 var Config = Schema.object({
@@ -19973,6 +20385,12 @@ var TOOL_GROUPS_TOOL = "tool_groups";
 var TOOL_GROUPS_MENU_ORDER = 2950;
 var CHANGE_EVENT = "tool-groups/change";
 var PRESET_SELECTED_EVENT = "agent-preset/selected";
+var liveAgentRestrictions = /* @__PURE__ */ new Map();
+var liveContextScopes = /* @__PURE__ */ new Map();
+function restrictionKeyOf(agent) {
+  const id = agent.session?.id;
+  return typeof id === "string" && id.length > 0 ? id : void 0;
+}
 function scopeInstaller(ctx) {
   const scopes = /* @__PURE__ */ new WeakMap();
   return {
@@ -19982,9 +20400,26 @@ function scopeInstaller(ctx) {
         scope = createScope(ctx, agent);
         scopes.set(agent, scope);
       }
-      return scope.ctx.tools.restrict({ deny: [...deny] });
+      const dispose = scope.ctx.tools.restrict({ deny: [...deny] });
+      const key = restrictionKeyOf(agent);
+      if (key === void 0) return dispose;
+      const previous = liveAgentRestrictions.get(key);
+      let live = true;
+      const record2 = {
+        dispose: () => {
+          if (!live) return;
+          live = false;
+          if (liveAgentRestrictions.get(key) === record2) liveAgentRestrictions.delete(key);
+          dispose();
+        }
+      };
+      liveAgentRestrictions.set(key, record2);
+      previous?.dispose();
+      return record2.dispose;
     },
     release(agent) {
+      const key = restrictionKeyOf(agent);
+      if (key !== void 0) liveAgentRestrictions.get(key)?.dispose();
       const scope = scopes.get(agent);
       if (scope === void 0) return;
       scopes.delete(agent);
@@ -20082,8 +20517,32 @@ function mount(ctx, config2, seams) {
   const settings = seams.settings ?? ctx.get("settings");
   const states = /* @__PURE__ */ new Map();
   const reportedInert = /* @__PURE__ */ new Set();
-  const catalog = () => resolveToolGroups(readOrchestrationDocument(settings));
-  const seatOfAgent = (agent) => {
+  const warnedMembers = /* @__PURE__ */ new Set();
+  let toolRoster = null;
+  const knownToolNames = () => {
+    if (toolRoster !== null) return toolRoster;
+    try {
+      const names = ctx.tools.schemas(scopeOf(ctx)).map((tool) => tool.name);
+      toolRoster = names.length === 0 ? void 0 : new Set(names);
+    } catch {
+      toolRoster = void 0;
+    }
+    return toolRoster;
+  };
+  ctx.on("tools/change", () => {
+    toolRoster = null;
+  });
+  const textLocale = () => localeFromPreference(readSettingsDocument2(settings, "locale")?.["preference"]);
+  const catalog = () => resolveToolGroups(readOrchestrationDocument2(settings), {
+    roster: knownToolNames(),
+    locale: textLocale(),
+    warn: (message) => {
+      if (warnedMembers.has(message)) return;
+      warnedMembers.add(message);
+      ctx.logger?.warn(`enpoi-tool-groups: ${message}`);
+    }
+  });
+  const seatOfAgent2 = (agent) => {
     try {
       const events = agent.session.ownEvents?.() ?? [];
       for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -20100,7 +20559,7 @@ function mount(ctx, config2, seams) {
     if (projections === null) return null;
     try {
       const state = projections.stateOf(agent.session, "toolGroups");
-      return state?.attached ?? preAttachFor(groups, seatOfAgent(agent));
+      return state?.attached ?? preAttachFor(groups, seatOfAgent2(agent));
     } catch {
       return null;
     }
@@ -20177,12 +20636,12 @@ function mount(ctx, config2, seams) {
       const appliedSet = new Set(state?.applied ?? []);
       const durable = state === void 0 ? null : plannedAttached(state.agent, groups);
       const pending = durable?.filter((groupId) => !appliedSet.has(groupId)) ?? [];
-      return renderMenuText(groups, appliedSet, pending, seatOfAgent(context.scope));
+      return renderMenuText(groups, appliedSet, pending, seatOfAgent2(context.scope));
     }
   });
   ctx.tools.register({
     name: TOOL_GROUPS_TOOL,
-    description: "List, attach, or detach on-demand tool groups. On-demand groups (peer interconnect, debug/observability) stay out of the tool list until attached; after `attach` the group's tools become callable only FROM THE NEXT TURN, so end the turn after attaching before calling them. Static groups are always on and cannot be attached or detached.",
+    description: "List, attach, or detach on-demand tool groups. On-demand groups (shipped families and operator-defined custom groups) stay out of the tool list until attached; after `attach` the group's tools become callable only FROM THE NEXT TURN, so end the turn after attaching before calling them. Static groups are always on and cannot be attached or detached.",
     parameters: {
       type: "object",
       properties: {
@@ -20211,16 +20670,8 @@ function mount(ctx, config2, seams) {
       const applied = state.applied ?? [];
       const durable = plannedAttached(agent, groups);
       const attached = durable ?? applied;
-      const seat2 = seatOfAgent(agent);
-      const rows = groups.groups.filter((group) => group.mode === "on-demand" && group.enabled && groupVisibleTo(group, seat2)).map((group) => ({
-        id: group.id,
-        label: group.label,
-        purpose: group.purpose,
-        mode: group.mode,
-        enabled: group.enabled,
-        attached: attached.includes(group.id),
-        members: [...group.members]
-      }));
+      const seat2 = seatOfAgent2(agent);
+      const rows = toolGroupRows(groups, attached, seat2);
       if (action === "list") {
         return { ok: true, action, group: "", attached: [...attached], groups: rows, reason: "" };
       }
@@ -20244,10 +20695,124 @@ function mount(ctx, config2, seams) {
   });
   log(`[enpoi-tool-groups] mounted (seat=${seat}, ${String(resolved.groups.length)} groups, on-demand: ${onDemand.join(", ") || "none"})
 `);
+  const membership = resolved.groups.map((group) => `${group.id}${group.enabled ? "" : "(disabled)"}=${group.members.join("|") || "(none)"}`).join(" ");
+  log(`[enpoi-tool-groups] effective membership (seat=${seat}): ${membership}
+`);
+  const controlHandler = async (agent, selection) => {
+    if (agent.session.header.agentPreset !== seat) {
+      throw new Error(`tool group control is not available for preset ${JSON.stringify(agent.session.header.agentPreset ?? "default")}`);
+    }
+    const groups = catalog();
+    const durable = plannedAttached(agent, groups);
+    if (durable === null) throw new Error("tool groups are unavailable in this session");
+    const previous = [...durable];
+    let attached = new Set(durable);
+    const sessionSeat = seatOfAgent2(agent);
+    for (const groupId of selection.attach ?? []) {
+      const planned = planGroupAction(groups, attached, "attach", groupId, sessionSeat);
+      if (!planned.ok) throw new Error(planned.reason);
+      attached = new Set(planned.attached);
+    }
+    for (const groupId of selection.detach ?? []) {
+      const planned = planGroupAction(groups, attached, "detach", groupId, sessionSeat);
+      if (!planned.ok) throw new Error(planned.reason);
+      attached = new Set(planned.attached);
+    }
+    const final = groups.groups.filter((group) => attached.has(group.id)).map((group) => group.id);
+    const deny = denyNames(groups, attached);
+    let probe;
+    try {
+      if (deny.length > 0) probe = installer.install(agent, deny);
+    } finally {
+      probe?.();
+    }
+    agent.session.append(CHANGE_EVENT, { attached: final }, { ignorable: true });
+    const state = ensure(agent);
+    const applied = state?.applied;
+    if (applied === null || applied === void 0 || applied.length !== final.length || applied.some((id, index) => id !== final[index])) {
+      try {
+        agent.session.append(CHANGE_EVENT, { attached: previous }, { ignorable: true });
+        safeEnsure(agent);
+      } catch (error62) {
+        throw new Error(`tool group filter failed to install and could not be reverted: ${String(error62)}`);
+      }
+      throw new Error("tool group filter failed to install for the requested set");
+    }
+    return { attached: final };
+  };
+  const controlRegistry = globalThis[Symbol.for("dsh.enpoi.toolGroupControl")] ??= /* @__PURE__ */ new WeakMap();
+  const controlRoot = toolGroupControlRoot(ctx);
+  const handlers = controlRegistry.get(controlRoot) ?? /* @__PURE__ */ new Map();
+  handlers.set(seat, controlHandler);
+  controlRegistry.set(controlRoot, handlers);
+  if (ctx.get("typert") !== void 0) {
+    void Promise.resolve().then(() => (init_remote(), remote_exports)).then((remote) => {
+      try {
+        remote.mountToolGroupsRemote(controlRoot);
+      } catch (error62) {
+        ctx.logger?.warn(`enpoi-tool-groups: toolGroups remote mount failed: ${String(error62)}`);
+      }
+    }).catch((error62) => {
+      ctx.logger?.warn(`enpoi-tool-groups: toolGroups remote module failed to load: ${String(error62)}`);
+    });
+  }
+  const contextHandler = async (agent, fields, record2 = true) => {
+    if (agent.session.header.agentPreset !== seat) {
+      throw new Error(`session context is not available for preset ${JSON.stringify(agent.session.header.agentPreset ?? "default")}`);
+    }
+    const key = restrictionKeyOf(agent);
+    if (key === void 0) throw new Error("session context requires an identified agent");
+    let personaText;
+    if (fields.persona !== void 0) {
+      const role = listRoleRegistry(ctx.get("settings"))[fields.persona];
+      if (role === void 0 || role.persona === void 0 || role.persona.trim() === "") {
+        throw new Error(`persona ${JSON.stringify(fields.persona)} is not an available role persona`);
+      }
+      personaText = role.persona;
+    }
+    const previous = liveContextScopes.get(key);
+    const scope = createScope(ctx, agent);
+    const disposers = [];
+    let committed = false;
+    try {
+      if (personaText !== void 0) {
+        disposers.push(scope.ctx.systemPrompt.section({ name: "peer:persona", order: 10210, text: personaText }));
+      }
+      if (fields.systemAppend !== void 0) {
+        disposers.push(scope.ctx.systemPrompt.section({ name: "peer:system-append", order: 10250, text: fields.systemAppend }));
+      }
+      if (record2) {
+        agent.session.append("peer/session-context", {
+          ...fields.systemAppend === void 0 ? {} : { systemAppend: fields.systemAppend },
+          ...fields.persona === void 0 ? {} : { persona: fields.persona }
+        }, { ignorable: true });
+      }
+      committed = true;
+    } finally {
+      if (!committed) {
+        for (const dispose of disposers) dispose();
+        void scope.dispose();
+      }
+    }
+    liveContextScopes.set(key, {
+      dispose: () => {
+        for (const dispose of disposers) dispose();
+        void scope.dispose();
+        liveContextScopes.delete(key);
+      }
+    });
+    previous?.dispose();
+  };
+  const contextRegistry = globalThis[Symbol.for("dsh.enpoi.peerSessionContext")] ??= /* @__PURE__ */ new WeakMap();
+  const contextHandlers = contextRegistry.get(controlRoot) ?? /* @__PURE__ */ new Map();
+  contextHandlers.set(seat, contextHandler);
+  contextRegistry.set(controlRoot, contextHandlers);
   ctx.on("agent/created", ({ agent }) => {
     safeEnsure(agent);
   });
   ctx.on("agent/disposed", ({ agent }) => {
+    const contextKey = restrictionKeyOf(agent);
+    if (contextKey !== void 0) liveContextScopes.get(contextKey)?.dispose();
     const state = states.get(agent.session.id);
     if (state === void 0) return;
     state.restriction?.();
@@ -20257,7 +20822,7 @@ function mount(ctx, config2, seams) {
   });
   const metaDisabled = () => {
     try {
-      const document = readOrchestrationDocument(settings);
+      const document = readOrchestrationDocument2(settings);
       const capabilities = document?.["capabilities"];
       return capabilities?.tools?.[TOOL_GROUPS_TOOL] === false;
     } catch {
@@ -20272,7 +20837,7 @@ function mount(ctx, config2, seams) {
     const agent = exec.agent;
     const groupId = parsed.group;
     if (agent === void 0 || groupId === void 0 || groupId.length === 0) return void 0;
-    const declared = preAttachFor(catalog(), seatOfAgent(agent));
+    const declared = preAttachFor(catalog(), seatOfAgent2(agent));
     return declared.includes(groupId) ? { kind: "allow" } : void 0;
   };
   const groupCallHint = (exec) => {
@@ -20313,8 +20878,8 @@ function mount(ctx, config2, seams) {
       return;
     }
     if (event.type === PRESET_SELECTED_EVENT) {
-      const state = states.get(session.id);
-      if (state !== void 0) safeEnsure(state.agent);
+      const live = states.get(session.id)?.agent ?? ctx.get("agents")?.get?.(session.id);
+      if (live !== void 0) safeEnsure(live);
     }
   });
 }
@@ -20334,5 +20899,6 @@ export {
   renderMenuText,
   resolveToolGroups,
   seatOfDescriptorLabel,
+  toolGroupRows,
   toolGroupsProjection
 };

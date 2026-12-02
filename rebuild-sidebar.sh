@@ -10,11 +10,26 @@
 # Run this after any `dsh plugin`/pnpm reinstall of the profile, which wipes
 # node_modules back to the published (broken) build.
 set -e
+
+# Harness checkout: HARNESS_ROOT wins, then the documented clone, then the
+# installer layout ($DSH_HOME/harness/current). The MCP-client link comes from
+# it; the sidebar builders resolve esbuild/lightningcss through the profile's
+# own node_modules (normal module resolution), never through checkout paths.
+DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
+HARNESS_ROOT="${HARNESS_ROOT:-$HOME/deepseek-harness}"
+if [ ! -d "$HARNESS_ROOT" ] && [ -d "$DSH_HOME/harness/current" ]; then
+  HARNESS_ROOT="$DSH_HOME/harness/current"
+fi
+
 # Ensure the MCP client package is resolvable from the profile (dynamic MCP mounting)
 mkdir -p node_modules/@deepseek-ai
-ln -sfn /home/adam/deepseek-harness/packages/mcp/mcp-client node_modules/@deepseek-ai/dsh-mcp-client
+if [ -d "$HARNESS_ROOT/packages/mcp/mcp-client" ]; then
+  ln -sfn "$HARNESS_ROOT/packages/mcp/mcp-client" node_modules/@deepseek-ai/dsh-mcp-client
+else
+  echo "warn: no harness checkout at $HARNESS_ROOT; skipping the dsh-mcp-client link" >&2
+fi
 
-PKG_DIR="$HOME/.dsh/profiles/web/node_modules/dsh-better-sidebar"
+PKG_DIR="$DSH_HOME/profiles/web/node_modules/dsh-better-sidebar"
 if [ ! -d "$PKG_DIR" ]; then
   echo "dsh-better-sidebar not installed in the web profile" >&2
   exit 1
@@ -24,7 +39,7 @@ cd "$PKG_DIR"
 # Restore the patched source files ONLY when the installed copy lost our
 # customizations (any pnpm/dsh-plugin reinstall wipes them). The marker grep
 # prevents clobbering NEWER local edits with the older backup.
-PATCH_DIR="$HOME/.dsh/profiles/web/sidebar-patch"
+PATCH_DIR="$DSH_HOME/profiles/web/sidebar-patch"
 if [ -d "$PATCH_DIR" ]; then
   cp -r "$PATCH_DIR/src/"* "$PKG_DIR/src/" 2>/dev/null || true
   cp "$PATCH_DIR/build-client.mjs" "$PKG_DIR/build-client.mjs" 2>/dev/null || true
@@ -33,38 +48,40 @@ if [ -d "$PATCH_DIR" ]; then
   echo "synced patched sidebar sources from $PATCH_DIR"
 fi
 
-# Point the builder at a local esbuild that exists on this machine.
-ESBUILD="$HOME/deepseek-harness/node_modules/.pnpm/esbuild@0.25.12/node_modules/esbuild"
-LIGHTNING="$HOME/deepseek-harness/node_modules/.pnpm/lightningcss@1.32.0/node_modules/lightningcss"
-if [ ! -d "$ESBUILD" ]; then
-  ESBUILD="$(find "$HOME/deepseek-harness/node_modules/.pnpm" -maxdepth 2 -type d -name 'esbuild@*' | sort | tail -1)/node_modules/esbuild"
+# The builders import `esbuild` and `lightningcss` by name. The deployed copy
+# lives under the profile's node_modules, so Node resolves both through the
+# profile install. Verify that, and resolve the esbuild binary for the host
+# bundle the same way — version-agnostic, no pnpm-store path.
+if ! node -e 'require.resolve("esbuild")' >/dev/null 2>&1 \
+  || ! node -e 'require.resolve("lightningcss")' >/dev/null 2>&1; then
+  echo "error: esbuild/lightningcss are not resolvable from $PKG_DIR" >&2
+  echo "       run pnpm install in the profile so its node_modules supplies both" >&2
+  exit 1
 fi
-if [ ! -d "$LIGHTNING" ]; then
-  LIGHTNING="$(find "$HOME/deepseek-harness/node_modules/.pnpm" -maxdepth 2 -type d -name 'lightningcss@*' | sort | tail -1)/node_modules/lightningcss"
-fi
-ESBUILD_BIN="$ESBUILD/bin/esbuild"
+ESBUILD_BIN="$(node -e 'const { dirname, join } = require("node:path"); console.log(join(dirname(require.resolve("esbuild")), "..", "bin", "esbuild"))')"
 if [ ! -x "$ESBUILD_BIN" ]; then
-  ESBUILD_BIN="$HOME/deepseek-harness/node_modules/.pnpm/esbuild@0.25.12/node_modules/esbuild/bin/esbuild"
+  echo "error: the resolved esbuild package has no executable bin at $ESBUILD_BIN" >&2
+  exit 1
 fi
 
-# Rewrite the builder's absolute import paths (they may point at a version
-# pnpm no longer has after repo updates).
-python3 - "$ESBUILD" "$LIGHTNING" <<'PY'
-import re, sys
-esbuild, lightning = sys.argv[1], sys.argv[2]
-for f in ('build-client.mjs',):
-    s = open(f).read()
-    s = re.sub(r"import \{ build \} from '[^']*esbuild[^']*'",
-               f"import {{ build }} from '{esbuild}/lib/main.js'", s)
-    s = re.sub(r"import \{ transform \} from '[^']*lightningcss[^']*'",
-               f"import {{ transform }} from '{lightning}/node/index.js'", s)
-    open(f, 'w').write(s)
-s = open('build-client.cjs').read()
-s = re.sub(r"require\('[^']*esbuild[^']*'\)", f"require('{esbuild}')", s)
-s = re.sub(r"require\('[^']*lightningcss[^']*'\)", f"require('{lightning}')", s)
-open('build-client.cjs', 'w').write(s)
-print('builder import paths updated')
-PY
+# Normalize any absolute esbuild/lightningcss specifier in the deployed
+# builder copies back to a bare one, so they keep normal module resolution. A
+# PATCH_DIR copy that predates the portability fix carries checkout-absolute
+# paths (some naming versions pnpm has since removed); the current sources
+# already use bare specifiers, for which this is a no-op. Node is guaranteed
+# here; python3 is not on a fresh macOS, so the rewrite uses node.
+node - <<'JS'
+const { readFileSync, writeFileSync } = require('node:fs')
+const normalize = (source) => source
+  .replace(/(import \{ build \} from )['"][^'"]*esbuild[^'"]*['"]/g, "$1'esbuild'")
+  .replace(/(import \{ transform \} from )['"][^'"]*lightningcss[^'"]*['"]/g, "$1'lightningcss'")
+  .replace(/require\((['"])[^'"]*esbuild[^'"]*\1\)/g, "require('esbuild')")
+  .replace(/require\((['"])[^'"]*lightningcss[^'"]*\1\)/g, "require('lightningcss')")
+for (const file of ['build-client.mjs', 'build-client.cjs', 'build-chunks.cjs']) {
+  writeFileSync(file, normalize(readFileSync(file, 'utf8')))
+}
+console.log('builder imports normalized to bare specifiers')
+JS
 
 cd "$PKG_DIR"
 node build-client.mjs
@@ -81,5 +98,10 @@ node --check lib/client-editor.js
   "--external:@deepseek-ai/*" >/dev/null
 node --check lib/index.js
 
-systemctl --user restart dsh-web.service
-echo "dsh-better-sidebar rebuilt (client+host) and dsh-web restarted."
+if command -v systemctl >/dev/null 2>&1 && systemctl --user cat dsh-web.service >/dev/null 2>&1; then
+  systemctl --user restart dsh-web.service
+  echo "dsh-better-sidebar rebuilt (client+host) and dsh-web restarted."
+else
+  echo "dsh-better-sidebar rebuilt (client+host)."
+  echo "Restart the web service to apply: dsh service restart (or systemctl --user restart dsh-web.service)"
+fi

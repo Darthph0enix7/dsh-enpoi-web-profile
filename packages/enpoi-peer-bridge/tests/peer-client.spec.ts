@@ -1,8 +1,63 @@
 import { describe, expect, it } from 'vitest'
+import { PEER_METHODS_DIGEST, PEER_SCHEMA_DIGEST } from '@deepseek-ai/dsh-api-peer'
 import { PeerBridgeError, PeerClient, type PeerFollowFrame, type PeerWebSocket } from '../src/peer-client.ts'
 import { FakeSocket, rpcResponse, SNAPSHOT } from './helpers.ts'
 
 describe('PeerClient envelope', () => {
+  it('reports the harness peer package\'s wire identity, not a hardcoded copy', async () => {
+    const requests: Record<string, unknown>[] = []
+    const client = new PeerClient({
+      endpoint: 'https://host', device: 'caller',
+      fetch: async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { payload: { args: { request: Record<string, unknown> } } }
+        requests.push(body.payload.args.request)
+        return rpcResponse({ protocolVersion: 1, harnessVersion: 'host', schemaDigest: PEER_SCHEMA_DIGEST,
+          methodsDigest: PEER_METHODS_DIGEST, hostDevice: 'h', capabilities: [], pairings: [] })
+      },
+    })
+    await client.handshake()
+    expect(requests[0]).toMatchObject({ schemaDigest: PEER_SCHEMA_DIGEST, protocolVersion: 1 })
+  })
+  it('compares both digests without refusing the host and preserves its instance identity', async () => {
+    const warnings: string[] = []
+    const client = new PeerClient({
+      endpoint: 'https://host', device: 'caller', schemaDigest: 'local-shape', harnessVersion: '1.0.0',
+      onCompatibilityWarning: (message) => { warnings.push(message) },
+      fetch: async (_input, init) => {
+        expect(init?.body).toEqual(expect.stringContaining('local-shape'))
+        return rpcResponse({ instanceId: 'boot-1', capabilities: ['shape-digest'], schemaDigest: 'remote-shape', methodsDigest: 'remote-methods' })
+      },
+    })
+    expect(await client.handshake()).toMatchObject({ instanceId: 'boot-1' })
+    expect(warnings).toEqual([expect.stringContaining('schemaDigest'), expect.stringContaining('methodsDigest')])
+  })
+
+  it('sends receipt, ready, job update, and export calls with their exact request fields', async () => {
+    const sent: unknown[] = []
+    const client = new PeerClient({
+      endpoint: 'https://host', device: 'caller',
+      fetch: async (_input, init) => {
+        if (typeof init?.body !== 'string') throw new Error('missing request body')
+        const body = JSON.parse(init.body) as { method: string; payload: { args: { request: Record<string, unknown> } } }
+        sent.push([body.method, body.payload.args.request])
+        return rpcResponse({})
+      },
+    })
+    const target = { alias: 'scratch' }
+    await client.receipt({ ...target, requestId: 'req-1', kind: 'create' })
+    await client.ready(target)
+    await client.jobUpdate({ ...target, requestId: 'req-2', jobId: 'job-1', fence: 2 })
+    await client.exportList(target)
+    await client.exportFetch({ ...target, path: 'note', maxBytes: 64 })
+    expect(sent).toEqual([
+      ['peer/receipt', { alias: 'scratch', requestId: 'req-1', kind: 'create' }],
+      ['peer/ready', target],
+      ['peer/jobUpdate', { alias: 'scratch', requestId: 'req-2', jobId: 'job-1', fence: 2 }],
+      ['peer/exportList', target],
+      ['peer/exportFetch', { alias: 'scratch', path: 'note', maxBytes: 64 }],
+    ])
+  })
+
   it('wraps unary calls in the SRC request envelope and decodes values', async () => {
     const bodies: Array<{ url: string; body: Record<string, unknown> }> = []
     const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -34,6 +89,54 @@ describe('PeerClient envelope', () => {
     await expect(offline.handshake()).rejects.toMatchObject({ code: 'peer/target-unreachable' })
   })
 
+  it('sends models and selectModel in the same envelope', async () => {
+    const bodies: Array<{ url: string; body: Record<string, unknown> }> = []
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push({ url: String(input), body: JSON.parse(String(init?.body)) as Record<string, unknown> })
+      return rpcResponse({ chains: [], models: [], selectableByThisAlias: { chains: [], models: [], requireZeroPrice: false, requireNoTraining: false, requireTools: false, allowSwitch: 'never' } })
+    }) as typeof fetch
+    const client = new PeerClient({ endpoint: 'https://host:8443', device: 'caller', fetch: fetchImpl })
+    await client.models({ alias: 'co-dev', participant: { kind: 'peer', name: 'caller' }, filter: { zeroPrice: true }, cursor: 'c1', limit: 7 })
+    await client.selectModel({
+      target: { kind: 'alias', alias: 'co-dev' },
+      participant: { kind: 'peer', name: 'caller' },
+      requestId: 'sw-1',
+      provider: 'antigravity',
+      model: 'a',
+      reasoningEffort: 'high',
+    })
+    expect(bodies.map(entry => entry.url)).toEqual([
+      'https://host:8443/api/peer/models',
+      'https://host:8443/api/peer/selectModel',
+    ])
+    expect(bodies[0]!.body).toMatchObject({
+      method: 'peer/models',
+      payload: { args: { request: { alias: 'co-dev', filter: { zeroPrice: true }, cursor: 'c1', limit: 7 } } },
+    })
+    expect(bodies[1]!.body).toMatchObject({
+      method: 'peer/selectModel',
+      payload: { args: { request: { requestId: 'sw-1', provider: 'antigravity', model: 'a', reasoningEffort: 'high' } } },
+    })
+  })
+
+  it('reports the configured caller version and never a drifting literal', async () => {
+    const requests: Record<string, unknown>[] = []
+    const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { payload: { args: { request: Record<string, unknown> } } }
+      requests.push(body.payload.args.request)
+      return rpcResponse({ protocolVersion: 1, harnessVersion: 'host', schemaDigest: '', hostDevice: 'h', capabilities: [], pairings: [] })
+    }) as typeof fetch
+    const explicit = new PeerClient({ endpoint: 'https://host', device: 'caller', fetch: fetchImpl, harnessVersion: '9.9.9-caller' })
+    await explicit.handshake()
+    expect(requests[0]!.harnessVersion).toBe('9.9.9-caller')
+    // The default comes from the installed identity, so it is a real version,
+    // not the retired hardcoded '0.1.6-alpha.2' literal.
+    const resolved = new PeerClient({ endpoint: 'https://host', device: 'caller', fetch: fetchImpl })
+    await resolved.handshake()
+    expect(requests[1]!.harnessVersion).not.toBe('0.1.6-alpha.2')
+    expect(String(requests[1]!.harnessVersion)).toMatch(/^\d+\.\d+\.\d+/u)
+  })
+
   it('sends Authorization when a token is configured', async () => {
     const headers: Array<Record<string, string>> = []
     const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -47,6 +150,94 @@ describe('PeerClient envelope', () => {
 })
 
 describe('PeerClient follow', () => {
+  it('passes the pairing bearer to the follow socket as connection headers', async () => {
+    const seen: Array<{ url: string; headers?: Record<string, string> }> = []
+    const client = new PeerClient({
+      endpoint: 'https://host:8443',
+      device: 'caller',
+      headers: { authorization: 'Bearer peer-secret' },
+      webSocket: (url, headers) => {
+        seen.push({ url, ...headers === undefined ? {} : { headers: { ...headers } } })
+        return new FakeSocket((socket, id) => socket.end(id))
+      },
+    })
+    await client.followOnce({ target: { kind: 'alias', alias: 'scratch' } }, AbortSignal.timeout(1000)).next().catch(() => undefined)
+    expect(seen[0]).toMatchObject({ url: 'wss://host:8443/api/remote.mux', headers: { authorization: 'Bearer peer-secret' } })
+  })
+
+  it('bounds explicit gap retries when a busy snapshot repeats without forward progress', async () => {
+    let generations = 0
+    const busy = { ...SNAPSHOT.state, latch: 'running' as const }
+    const client = new PeerClient({ endpoint: 'https://host', device: 'caller', backoff: { initialMs: 1, maxMs: 1, factor: 1 },
+      webSocket: () => new FakeSocket((socket, id) => {
+        generations += 1
+        socket.frame(id, { ...SNAPSHOT, cursor: 1, state: busy })
+        socket.frame(id, { type: 'gap', fromSeq: 2, toSeq: 2, reason: 'idle-timeout', resync: 'refollow-and-page' })
+      }),
+    })
+    await expect((async () => {
+      for await (const frame of client.follow({ target: { kind: 'alias', alias: 'scratch' } }, AbortSignal.timeout(1000))) expect(frame.type).not.toBe('end')
+    })()).rejects.toMatchObject({ code: 'peer/gap' })
+    expect(generations).toBe(4)
+  })
+
+  it('ends a settled target when the generation closes after its complete opening snapshot', async () => {
+    let generations = 0
+    const frames: string[] = []
+    const client = new PeerClient({ endpoint: 'https://host', device: 'caller', backoff: { initialMs: 1, maxMs: 1, factor: 1 },
+      webSocket: () => new FakeSocket((socket, id) => {
+        generations += 1
+        socket.frame(id, { ...SNAPSHOT, cursor: 7 })
+        socket.frame(id, { type: 'gap', fromSeq: 8, toSeq: null, reason: 'upstream-closed', resync: 'refollow-and-page' })
+      }),
+    })
+    for await (const frame of client.follow({ target: { kind: 'alias', alias: 'scratch' } }, AbortSignal.timeout(1000))) frames.push(frame.type)
+    expect(frames).toEqual(['snapshot', 'end'])
+    expect(generations).toBe(1)
+  })
+  it('acks each consumed item in order, skips the gap, then repairs on a new generation', async () => {
+    const acks: unknown[] = []
+    const calls: string[] = []
+    let generation = 0
+    const client = new PeerClient({
+      endpoint: 'https://host', device: 'caller', backoff: { initialMs: 1, maxMs: 1, factor: 1 },
+      fetch: async () => { calls.push('page'); return rpcResponse({ records: [{ seq: 2, time: 0, type: 'user/message', data: {} }], hasMore: false }) },
+      webSocket: () => {
+        const current = ++generation
+        return new FakeSocket((socket, id) => {
+          calls.push(`open-${current}`)
+          socket.frame(id, { ...SNAPSHOT, cursor: current === 1 ? 1 : 3 })
+        }, (socket, id, ack) => {
+          acks.push(ack)
+          if (current === 1 && acks.length === 1) socket.frame(id, { type: 'state', state: SNAPSHOT.state, cursor: 1 })
+          else if (current === 1) {
+            socket.emit('message', { data: JSON.stringify({ type: 'item', streamId: id, value: { type: 'gap', fromSeq: 2, toSeq: 2, reason: 'queue-overflow', resync: 'refollow-and-page' } }) })
+            socket.emit('message', { data: JSON.stringify({ type: 'error', streamId: id, error: { code: 'peer/gap' } }) })
+          } else socket.frame(id, { type: 'end', reason: 'target-detached' })
+        })
+      },
+    })
+    const frames: string[] = []
+    for await (const frame of client.follow({ target: { kind: 'alias', alias: 'scratch' } }, AbortSignal.timeout(150))) {
+      frames.push(frame.type)
+      if (frame.type === 'end') break
+    }
+    expect(frames).toEqual(['snapshot', 'state', 'gap', 'event', 'snapshot', 'end'])
+    expect(acks).toEqual([{ type: 'ack', frame: 1 }, { type: 'ack', frame: 2 }, { type: 'ack', frame: 1 }])
+    expect(calls).toEqual(['open-1', 'open-2', 'page'])
+  })
+
+  it('surfaces follow-capacity instead of reopening immediately', async () => {
+    let opens = 0
+    const client = new PeerClient({ endpoint: 'https://host', device: 'caller', maxReconnects: 0,
+      webSocket: () => new FakeSocket((socket, id) => {
+        opens += 1
+        socket.emit('message', { data: JSON.stringify({ type: 'error', streamId: id, error: { code: 'peer/unavailable', details: { reason: 'follow-capacity' } } }) })
+      }),
+    })
+    await expect(client.follow({ target: { kind: 'alias', alias: 'scratch' } }, AbortSignal.timeout(150)).next()).rejects.toMatchObject({ message: expect.stringContaining('back off') })
+    expect(opens).toBe(1)
+  })
   it('streams frames and surfaces stream error frames', async () => {
     const sockets: FakeSocket[] = []
     const client = new PeerClient({
@@ -180,5 +371,72 @@ describe('PeerClient follow', () => {
       }
     }).rejects.toThrowError(PeerBridgeError)
     expect(generation).toBe(1)
+  })
+
+  it('rethrows caller-terminal peer errors instead of retrying at backoff cadence', async () => {
+    for (const code of ['peer/not-paired', 'peer/not-found', 'peer/forbidden']) {
+      let generation = 0
+      const client = new PeerClient({
+        endpoint: 'https://host',
+        device: 'caller',
+        fetch: (async () => rpcResponse({})) as typeof fetch,
+        backoff: { initialMs: 1, maxMs: 2, factor: 2 },
+        webSocket: (): PeerWebSocket => {
+          generation += 1
+          return new FakeSocket((self, streamId) => {
+            self.fail(streamId, { code, message: 'terminal' })
+          })
+        },
+      })
+      const controller = new AbortController()
+      await expect(async () => {
+        for await (const _frame of client.follow({ target: { kind: 'alias', alias: 'x' } }, controller.signal)) {
+          // drain
+        }
+      }).rejects.toMatchObject({ code })
+      expect(generation).toBe(1)
+    }
+  })
+
+  it('warns with the missing range when a repair cannot prove contiguity', async () => {
+    const warnings: Array<{ from: number; to: number }> = []
+    let generation = 0
+    const fetchImpl = (async () => rpcResponse({
+      records: [{ seq: 7, time: 1, type: 'assistant/message', data: {} }],
+      hasMore: false,
+    })) as typeof fetch
+    const client = new PeerClient({
+      endpoint: 'https://host',
+      device: 'caller',
+      fetch: fetchImpl,
+      backoff: { initialMs: 1, maxMs: 2, factor: 2 },
+      onWarning: hole => { warnings.push(hole) },
+      webSocket: (): PeerWebSocket => {
+        generation += 1
+        const current = generation
+        return new FakeSocket((self, streamId) => {
+          if (current === 1) {
+            self.frame(streamId, { ...SNAPSHOT, cursor: 5 })
+            self.end(streamId)
+          } else {
+            self.frame(streamId, {
+              ...SNAPSHOT,
+              cursor: 8,
+              records: [{ seq: 8, time: 2, type: 'assistant/message', data: {} }],
+            })
+            self.end(streamId)
+          }
+        })
+      },
+    })
+    const controller = new AbortController()
+    const seen: string[] = []
+    for await (const frame of client.follow({ target: { kind: 'alias', alias: 'x' } }, controller.signal)) {
+      if (frame.type === 'event') seen.push(`event:${String(frame.record.seq)}`)
+      if (frame.type === 'snapshot') seen.push(`snapshot:${String(frame.cursor)}`)
+      if (seen.includes('snapshot:8')) controller.abort()
+    }
+    expect(seen).toEqual(['snapshot:5', 'event:7', 'snapshot:8'])
+    expect(warnings).toEqual([{ from: 6, to: 7 }])
   })
 })

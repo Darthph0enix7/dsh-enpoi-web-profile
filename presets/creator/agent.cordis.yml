@@ -1,3 +1,10 @@
+# NON-RUNTIME SNAPSHOT — do not edit for behavior.
+# No loader or installer reads this tree. The live composition is the inline
+# `preset-<id>` row in ../../cordis.patch.yml (`config.plugins`), and
+# scripts/install.sh deliberately skips `presets/` when seeding the profile.
+# Retained only as a fixture/reference for profile tests; the only file read
+# is agent.cordis.yml, by profile/web/packages/enpoi-debug/tests/tools.spec.ts.
+# Edits here do not affect a running deployment.
 # The `creator` agent preset: Enpoi Harness Creator — ONLY touches the harness itself.
 #
 # Purpose: repair and configure the DeepSeek Harness when it breaks — its
@@ -14,9 +21,12 @@
 # Trust: this preset has shell and filesystem access. Treat a session on it as
 # shell access to the harness home and repo.
 #
-# Toolset: deliberately minimal — edit/write + read + search + bash + cordis
-# inspection + skill loading. No subagents, no workflows, no web, no compaction,
-# no planning, no todo — keep the surface small so the model stays on harness.
+# Toolset: the common operator surface PLUS the creator trio (`plugin_manager`
+# and `cordis_inspect`). The live composition is the `preset-creator` row in
+# ../../cordis.patch.yml; this snapshot must not claim a narrower surface. The
+# creator is the ONE seat that may inspect the Cordis runtime and manage
+# plugins; orchestrator/sysadmin and every delegated child have those tools
+# denied at both the presentation and pre-execute boundaries.
 
 - id: persona
   name: '@deepseek-ai/dsh-persona'
@@ -33,6 +43,16 @@
       - You have: read, grep/glob, edit/write, bash, settings.mutate (via editing ~/.dsh/settings.yaml or cordis.patch.yml), and plugin management.
       - For updates, you will use `ds sync` / `dsh plugin install` / `pnpm` — never hand-edit installed bundles in node_modules.
       - Prefer reading a file to guessing its shape. Verify mounts with `cordis_inspect` when needed, but keep changes inside the harness plane.
+
+      Context & delegation: before a multi-step change or any dispatch, pin the
+      task state and invariants on the whiteboard (whiteboard_write /
+      whiteboard_pin) — children read the board but never author it (lineage
+      gate), and the context keeper checkpoints the session automatically, so
+      do not duplicate a brief by hand. Offload bounded edits to a fixer,
+      codebase mapping to an explorer, and any live-web question to ONE
+      librarian with a research dial (standard default); the librarian archives
+      with custom_research-fetch and verifies with custom_research-verify —
+      never fetch, save, or extract web research in this session.
 
       Load the `editing-cordis-compositions` skill before writing or changing a composition.
 

@@ -5,7 +5,9 @@
  * `[Max]`), context windows, and variants are read from the keypool-served
  * `/catalog.json` — never hard-coded — so a model added upstream appears
  * without a package release. The live fetch at startup falls back to the
- * bundled snapshot (data, not code) when the keypool is unreachable.
+ * bundled snapshot (data, not code) when the keypool is unreachable; a
+ * baseURL that is not loopback (the post-flip direct-vendor route) has no
+ * catalog endpoint and resolves the snapshot without fetching.
  *
  * @module dsh-enpoi-commandcode-provider/catalog
  */
@@ -60,25 +62,23 @@ export function parseCatalog(raw: unknown): CatalogEntry[] {
   return entries
 }
 
-/** Find one entry by exact id, then by short (vendor-stripped) id. */
+/** Find one entry by its exact id. A short or vendor-stripped id never matches. */
 export function entryFor(entries: readonly CatalogEntry[], modelId: string): CatalogEntry | undefined {
-  const exact = entries.find(entry => entry.id === modelId)
-  if (exact !== undefined) return exact
-  const short = modelId.split('/').pop() ?? modelId
-  return entries.find(entry => entry.id === short || entry.id.split('/').pop() === short)
+  return entries.find(entry => entry.id === modelId)
 }
 
 /**
- * Whether one catalog entry accepts image input. Unknown entries are
- * permissive: forwarding an image can at worst be rejected upstream, while
- * omitting it silently loses information.
+ * Whether one catalog entry accepts image input. Only an explicit
+ * `attachment:true` or an `image` input modality states image support; an
+ * unknown entry or one whose modalities the catalog leaves silent claims
+ * nothing, so request admission omits the image instead of risking a
+ * rejection after the user message is durable.
  */
 export function visionOf(entry: CatalogEntry | undefined): boolean {
-  if (entry === undefined) return true
+  if (entry === undefined) return false
   if (entry.attachment === true) return true
   const inputs = entry.modalities?.input
-  if (Array.isArray(inputs) && inputs.length > 0) return inputs.includes('image')
-  return true
+  return Array.isArray(inputs) && inputs.includes('image')
 }
 
 /** Declared input modalities, or undefined when the catalog says nothing. */
@@ -104,21 +104,74 @@ export function contextWindowOf(entry: CatalogEntry | undefined): number | undef
   return typeof context === 'number' && context > 0 ? context : undefined
 }
 
+/** The maximum output tokens the catalog declares, when it does. */
+export function maxOutputTokensOf(entry: CatalogEntry | undefined): number | undefined {
+  const output = entry?.limit?.output
+  return typeof output === 'number' && output > 0 ? output : undefined
+}
+
 /** The plan badge embedded in a catalog display name (`[Go+]`, `[Pro+]`, `[Max]`). */
 export function planBadgeOf(entry: CatalogEntry | undefined): string | undefined {
   const match = /\[[^\]]+\]\s*$/.exec(entry?.name ?? '')
   return match?.[0]
 }
 
-/** One catalog source: the live keypool endpoint or the bundled snapshot. */
-export type CatalogSource = 'live' | 'snapshot'
+/** One catalog source: the live keypool endpoint, the bundled snapshot, or none. */
+export type CatalogSource = 'live' | 'snapshot' | 'none'
+
+/**
+ * Operator control over the bundled snapshot. `auto` fetches the live keypool
+ * catalog when the baseURL is loopback and falls back to the snapshot; `pin`
+ * always serves the bundled snapshot without fetching; `off` refuses the
+ * fallback — a route whose live catalog cannot answer resolves no models
+ * instead of silently serving a possibly stale snapshot.
+ */
+export type CatalogSnapshotMode = 'auto' | 'pin' | 'off'
+
+/** The stamp of the bundled snapshot file (`catalog.snapshot.meta.json`). */
+export interface CatalogSnapshotStamp {
+  /** Monotonic refresh counter; the shipped snapshot is version 1. */
+  version: number
+  /** ISO timestamp of the fetch that produced this snapshot. */
+  fetchedAt: string
+  /** Entries the snapshot holds. */
+  entryCount: number
+  /** Where the snapshot was fetched from; absent for the shipped snapshot. */
+  source?: string
+}
+
+/**
+ * Whether one base URL addresses the local machine. Only the keypool proxy
+ * serves `catalog.json`; a route pointed straight at the vendor (the post-flip
+ * direct path) has no catalog endpoint, so the store must not probe it.
+ * @param baseURL - the route base URL.
+ * @returns true for a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+ */
+export function isLoopbackBaseURL(baseURL: string): boolean {
+  let host: string
+  try {
+    host = new URL(baseURL).hostname
+  } catch (_invalidBaseURL) {
+    return false
+  }
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+  if (bare === 'localhost' || bare === '::1') return true
+  const octets = bare.split('.')
+  return octets.length === 4
+    && octets[0] === '127'
+    && octets.every(octet => /^\d{1,3}$/.test(octet) && Number(octet) <= 255)
+}
 
 /** Options for {@link CatalogStore}. */
 export interface CatalogStoreOptions {
-  /** Route base URL, e.g. `http://127.0.0.1:8899/commandcode`. */
+  /** Route base URL, e.g. `https://api.commandcode.ai` or a legacy loopback keypool. */
   baseURL: string
   /** Bundled snapshot entries used when the live fetch fails. */
   snapshot: readonly CatalogEntry[]
+  /** Snapshot policy; defaults to `auto`. */
+  mode?: CatalogSnapshotMode
+  /** Stamp of the bundled snapshot, when the snapshot file carried one. */
+  stamp?: CatalogSnapshotStamp
   /** Injectable fetch for tests. */
   fetchImpl?: typeof fetch
   /** Live-fetch timeout; defaults to 5 s. */
@@ -128,12 +181,14 @@ export interface CatalogStoreOptions {
 /**
  * Startup catalog loader: one fetch per route, cached. `start()` is fire and
  * forget (the plugin's apply does not block the boot); readers await
- * `entries()`, which resolves from the live catalog or the snapshot.
+ * `entries()`, which resolves from the live catalog, the bundled snapshot, or
+ * an empty list under the `off` policy.
  */
 export class CatalogStore {
   private pending: Promise<CatalogEntry[]> | undefined
   private resolved: CatalogEntry[] | undefined
   private origin: CatalogSource = 'snapshot'
+  private failure: string | undefined
 
   constructor(private readonly options: CatalogStoreOptions) {}
 
@@ -142,7 +197,7 @@ export class CatalogStore {
     void this.load().catch(() => undefined)
   }
 
-  /** The catalog entries, fetching once on first demand. */
+  /** The catalog entries, resolving once on first demand. */
   async entries(): Promise<readonly CatalogEntry[]> {
     return await this.load()
   }
@@ -152,18 +207,48 @@ export class CatalogStore {
     return this.origin
   }
 
+  /** Why the fallback was refused or the live fetch failed, when it did. */
+  error(): string | undefined {
+    return this.failure
+  }
+
+  /** The bundled snapshot's stamp, when the snapshot file carried one. */
+  stamp(): CatalogSnapshotStamp | undefined {
+    return this.options.stamp
+  }
+
   private load(): Promise<CatalogEntry[]> {
     if (this.resolved !== undefined) return Promise.resolve(this.resolved)
-    this.pending ??= this.fetchLive().then((entries) => {
+    // Built inside the assignment so a concurrent caller cannot start a second
+    // fetch. `resolveEntries` never rejects: every path settles an entry list
+    // and its source, including the `off` policy's empty refusal.
+    this.pending ??= this.resolveEntries().then(({ entries, source }) => {
       this.resolved = entries
-      this.origin = 'live'
+      this.origin = source
       return entries
-    }).catch(() => {
-      this.resolved = [...this.options.snapshot]
-      this.origin = 'snapshot'
-      return this.resolved
     })
     return this.pending
+  }
+
+  private async resolveEntries(): Promise<{ entries: CatalogEntry[]; source: CatalogSource }> {
+    const mode = this.options.mode ?? 'auto'
+    if (mode === 'pin') return { entries: [...this.options.snapshot], source: 'snapshot' }
+    // The catalog endpoint lives on the keypool. A direct-vendor baseURL has
+    // none, so a loopback probe is the only live path.
+    if (isLoopbackBaseURL(this.options.baseURL)) {
+      try {
+        return { entries: await this.fetchLive(), source: 'live' }
+      } catch (error) {
+        this.failure = error instanceof Error ? error.message : String(error)
+        if (mode === 'off') return { entries: [], source: 'none' }
+        return { entries: [...this.options.snapshot], source: 'snapshot' }
+      }
+    }
+    if (mode === 'off') {
+      this.failure = `no live catalog endpoint for ${this.options.baseURL} and the snapshot fallback is off`
+      return { entries: [], source: 'none' }
+    }
+    return { entries: [...this.options.snapshot], source: 'snapshot' }
   }
 
   private async fetchLive(): Promise<CatalogEntry[]> {

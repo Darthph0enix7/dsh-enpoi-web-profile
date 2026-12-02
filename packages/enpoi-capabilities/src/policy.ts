@@ -8,9 +8,11 @@
  * editable); the shipped defaults below are code, not YAML.
  *
  * Resolution order (Oracle plan gate, amended):
- *   capability-disabled → read-only veto → agent bashPatterns → agent tool
- *   → global bashPatterns → global tool → grants (same granularity as the
- *   ask they short-circuit) → MCP wildcards → defaults.unknownTools.
+ *   capability-disabled → read-only veto → agent bashPatterns → agent
+ *   tools.bash → operator bashPatterns → operator tools.bash deny → shipped
+ *   non-catch-all rules → operator tools.bash ask/allow → shipped catch-all/
+ *   default; grants short-circuit an ask at the same granularity; non-bash
+ *   tools use the matrix → MCP wildcards → defaults.unknownTools.
  * Deny terminates immediately; grants NEVER upgrade a deny.
  */
 
@@ -69,8 +71,25 @@ export type PolicyDecision =
     broadAllow?: { label: string }
   }
 
+/**
+ * Shared read-only session execution veto list (consumed by policy resolution
+ * and the client permissions mirror). Covers local mutation tools plus the
+ * mutating peer controls; discovery and status reads (`peer_status`,
+ * `peer_sessions`, `peer_models`, `peer_asks`) remain allowed.
+ */
+export const READ_ONLY_VETO_TOOLS: readonly string[] = Object.freeze([
+  'bash',
+  'edit',
+  'write',
+  'str_replace_editor',
+  'peer_switch_model',
+  'peer_ask',
+  'peer_answer',
+  'peer_cancel',
+])
+
 /** Tools treated as mutations for the read-only session veto. */
-const MUTATION_TOOLS = new Set(['bash', 'edit', 'write', 'str_replace_editor'])
+const MUTATION_TOOLS = new Set(READ_ONLY_VETO_TOOLS)
 
 /**
  * Whether an asking session runs in Full access: approval prompts disabled AND
@@ -121,10 +140,12 @@ const REVIEW_CHILD_PERSONA = /^you are the (?:oracle|reviewer|critic|referee|cha
  * Tools a seat may never CALL, enforced at the pre-execute boundary.
  *
  * The presentation layer is the primary mechanism: the `creator` tool group in
- * the `enpoi-tool-groups` catalog pre-attaches only to the Creator seat, so
- * orchestrator and sysadmin never SEE `plugin_manager` or the two
- * `cordis_inspect_*` tools (their group's deny filter removes them from the
- * advertised surface; `denyNames` in `enpoi-tool-groups/catalog`). This table
+ * the `enpoi-tool-groups` catalog belongs to the Creator seat alone
+ * (`seats: ['creator']`) and pre-attaches nowhere, so orchestrator and sysadmin
+ * never SEE `plugin_manager` or `cordis_inspect` — the group is
+ * omitted from their advertised surface (their menu carries a seat-only notice
+ * instead of an attach state; `groupVisibleTo`/`denyNames` in
+ * `enpoi-tool-groups/catalog`). This table
  * is the EXECUTION backstop behind that structural absence — a call that
  * reaches the pre-execute boundary anyway (a stale composition, a direct
  * invocation path) is denied with the seat message. The cost is accepted and
@@ -135,8 +156,8 @@ const REVIEW_CHILD_PERSONA = /^you are the (?:oracle|reviewer|critic|referee|cha
  * seat's shipped list when it names one.
  */
 export const SHIPPED_SEAT_TOOL_DENY: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  orchestrator: Object.freeze(['plugin_manager', 'cordis_inspect_list', 'cordis_inspect_query']),
-  sysadmin: Object.freeze(['plugin_manager', 'cordis_inspect_list', 'cordis_inspect_query']),
+  orchestrator: Object.freeze(['plugin_manager', 'cordis_inspect']),
+  sysadmin: Object.freeze(['plugin_manager', 'cordis_inspect']),
 })
 
 /** Read one plain record from an unknown value. */
@@ -161,6 +182,38 @@ export function seatToolDenyFor(seat: string | undefined, document: unknown): re
   return SHIPPED_SEAT_TOOL_DENY[seat] ?? []
 }
 
+/**
+ * Shipped per-seat tool policy: a seat's own default for one tool, consulted
+ * after the operator's global `tools` rows and before the shipped global
+ * table. Seat ids are role ids ({@link agentRoleOf}), the same key
+ * {@link SHIPPED_SEAT_TOOL_DENY} uses.
+ *
+ * The orchestrator seat drives the device-to-device peer interconnect. The
+ * peer family is the operator's own agent-to-agent surface: the pairing
+ * document is human-authored, the tool group is on-demand, and the remote
+ * host independently policies everything the request asks it to execute. An
+ * unattended orchestrator turn must therefore not park on an approval card
+ * for its own peer calls (operator principle: shipped defaults are fully
+ * configured; observed live — `peer_status` carded the orchestrator on every
+ * call). Every other seat keeps the family on the documented `peer_`
+ * exemption, i.e. the unknown-tools ask: a seat with no pairing context has
+ * no peer call to make, and an explicit operator row or grant still settles
+ * the ask. A delegated child never inherits a seat default — its ask must
+ * reach the parent-forwarding path like any other policy ask.
+ */
+export const SHIPPED_SEAT_TOOL_POLICY: Readonly<Record<string, Readonly<Record<string, PermissionPolicy>>>> = Object.freeze({
+  orchestrator: Object.freeze({
+    peer_status: 'allow',
+    peer_sessions: 'allow',
+    peer_models: 'allow',
+    peer_switch_model: 'allow',
+    peer_ask: 'allow',
+    peer_asks: 'allow',
+    peer_answer: 'allow',
+    peer_cancel: 'allow',
+  }),
+})
+
 /** Shipped global defaults (user-editable via settings; absent keys fall here). */
 export const SHIPPED_TOOL_DEFAULTS: Record<string, PermissionPolicy> = {
   read: 'allow', glob: 'allow', grep: 'allow', read_image: 'allow',
@@ -173,6 +226,7 @@ export const SHIPPED_TOOL_DEFAULTS: Record<string, PermissionPolicy> = {
   // only where the operator defines the customTools rows.
   'custom_research-fetch': 'allow', 'custom_research-verify': 'allow',
   todo_write: 'allow',
+  run_code: 'allow',
   memory_search: 'allow', memory_save: 'allow', memory_rescind: 'allow', memory_confirm: 'allow',
   oracle_review: 'allow', request_evidence: 'allow',
   roundtable: 'allow', chorus: 'allow', subagent: 'allow', task: 'allow',
@@ -186,17 +240,31 @@ export const SHIPPED_TOOL_DEFAULTS: Record<string, PermissionPolicy> = {
   // Read-only introspection: an unattended peer/driver run must be able to look
   // at its own session, diagnostics, and history without parking on an ask
   // nobody is there to answer (observed live: session_debug parked a turn).
+  // `fast_report` is the dsh-fast SESSION performance card (/fast): a root-only
+  // diagnostics read with no recipient parameter, but it is still denied to
+  // every delegated child so the settlement notice remains the single report.
   // Mutations keep their policy — registering a council, writing the board, or
   // any execution still asks.
   session_debug: 'allow', diagnostics_report: 'allow', fast_report: 'allow',
   session_search: 'allow', session_trace: 'allow',
   session_event_search: 'allow', session_event_read: 'allow', session_event_trace: 'allow',
+  // dsh-compressor rescue (doc 93): the augment ships crushed tool results as
+  // `<<compressor:hash>>` locators; retrieving the original text is read-only
+  // and scoped to the calling session, so it rides the same read-only
+  // introspection family. The subagent keep list (`SHARED_CHILD_KEEP`) pins it
+  // for delegated children as well.
+  compressor_retrieve: 'allow',
   council_list: 'allow',
   // Fleet recovery (doc 07): the orchestrator continues a child that stopped
   // before its end result — the settlement notice names its session id and
-  // reason. Messaging and listing its own children is core orchestration;
-  // stopping a child stays an ask, like killing a background job.
-  send_message: 'allow', list_agents: 'allow', interrupt_agent: 'ask',
+  // reason. Messaging, listing, and stopping its own children is core
+  // orchestration, so it must not park an unattended root on an approval card:
+  // interrupting a child that is itself blocked on a forwarded ask otherwise
+  // needed a second card and an unattended root could never stop it. Children
+  // stay denied (`SHARED_CHILD_DENY`), so only the operator seat holds it.
+  // `wait_agent` is the explicit block-on-input tool beside them: it only waits
+  // for the next inbox delivery and has no side effect.
+  send_message: 'allow', list_agents: 'allow', wait_agent: 'allow', interrupt_agent: 'allow',
   // The whiteboard is permanent core orchestrator context (doc 66 §3c/§67 §B):
   // its five per-feature asks fold into ONE family policy (the curated
   // `whiteboard_*` row in the Permissions UI, permissions-model.ts
@@ -221,14 +289,28 @@ export const SHIPPED_TOOL_DEFAULTS: Record<string, PermissionPolicy> = {
   create_goal: 'allow', get_goal: 'allow', update_goal: 'allow',
   exit_plan_mode: 'allow',
   ralph: 'allow', workflow: 'allow',
+  // The child-scoped completion tool a structured subagent MUST call to finish
+  // (a Ralph round, or any workflow `agent(prompt, { schema })`). It only
+  // records the child's report on that child's own scope — no filesystem,
+  // network, or fleet effect — so an ask here parks an unattended Ralph or
+  // workflow loop on an approval card for its own completion. Observed live:
+  // a Ralph round child forwarded an approval card for `structured_output`
+  // (matched rule: defaults) before the loop could complete.
+  structured_output: 'allow',
   // On-demand tool groups: list/attach/detach session-scoped tool families.
   // Attach/detach only decide which advertised rows this session MAY call —
   // every row keeps its own policy — and both directions are reversible.
   tool_groups: 'allow',
   // Harness introspection is read-only. The creator tool group keeps it off
   // the orchestrator and sysadmin advertised surfaces; this default decides
-  // the creator seat (and any future seat that advertises the tools).
-  cordis_inspect_list: 'allow', cordis_inspect_query: 'allow',
+  // the creator seat (and any future seat that advertises the tool). Upstream
+  // merged the fork's list/query pair into this single `cordis_inspect`.
+  cordis_inspect: 'allow',
+  // Agent Teams board controls are conditional on the session's Team mode, so
+  // they only reach a model that opted in; the operations are session-scoped
+  // task-board writes, never a cross-session or filesystem effect. A child
+  // that is a generic Team worker gets them through its role allowlist.
+  team_task_create: 'allow', team_task_get: 'allow', team_task_list: 'allow', team_task_update: 'allow',
   // Harness authoring: the creator tool group presents it to the creator seat
   // alone, and the seat table in this file backs that absence at pre-execute
   // (orchestrator/sysadmin get the seat denial if a call somehow arrives). The
@@ -262,11 +344,30 @@ export const SHIPPED_TOOL_DEFAULT_EXEMPTIONS: readonly { prefix: string; except?
   },
   {
     prefix: 'peer_',
-    reason: 'first-party on-demand fleet tools (peer_ask, peer_asks, peer_answer, peer_cancel, peer_status) mount from enpoi-peer-bridge only while the peer driver runs; a call reaches another device\'s agent, so until the operator sets a row the unknown-tools ask is the intended gate',
+    reason: 'first-party on-demand fleet tools (peer_status, peer_sessions, peer_models, peer_switch_model, peer_ask, peer_asks, peer_answer, peer_cancel) mount from enpoi-peer-bridge only while the peer driver runs; a call reaches another device\'s agent, so until the operator sets a row the unknown-tools ask is the intended gate',
   },
 ])
 
+/**
+ * Resolution note for the `mcp__` exemption above: unconfigured MCP names do
+ * not fall to `defaults.unknownTools`. A mounted server's tools resolve through
+ * the MCP wildcard ladder and, with no exact row or server wildcard, to the
+ * shipped MCP default (`allow`). Set an operator row or server wildcard to gate
+ * that server's surface.
+ */
 export const SHIPPED_BASH_PATTERNS: BashPattern[] = [
+  // Durable attachment-store rail (2026-11-29). An image/file blob under
+  // `$DSH_HOME/attachments` is content-addressed session state: deleting or
+  // rewriting one leaves every retained reference pointing at a missing
+  // object, and the next provider request fails with "Attachment object is
+  // missing". These patterns carry the intent for the Permissions page; the
+  // matcher-backed command check in `referencesAttachmentStore` also catches
+  // spellings a whole-command glob cannot (it runs before these rules).
+  { pattern: '* *dsh/attachments*', policy: 'deny' },
+  { pattern: '* *DSH_HOME*attachments*', policy: 'deny' },
+  { pattern: '* *HOME*attachments*', policy: 'deny' },
+  { pattern: '* *attachments/v1/objects*', policy: 'deny' },
+  { pattern: '* *attachments/v1/tmp*', policy: 'deny' },
   { pattern: 'git *', policy: 'allow' },
   { pattern: 'rm', policy: 'ask' },
   { pattern: 'rm *', policy: 'ask' },
@@ -295,17 +396,392 @@ export const SHIPPED_BASH_PATTERNS: BashPattern[] = [
   { pattern: 'find * -delete*', policy: 'ask' },
   { pattern: 'find * -exec rm*', policy: 'ask' },
   { pattern: 'find * -execdir rm*', policy: 'ask' },
+  // Critical infrastructure and port collision rails. The harness owns its
+  // tailnet HTTPS port and the `:3080` peer forwarder, so claiming, releasing,
+  // or resetting either is an operator decision. `--reset` is the flag form
+  // `ds serve-off` and newer CLIs use; `reset`/`clear` are the legacy
+  // subcommands, and `--https=<port>` covers `off`/`on` on any configured port.
+  { pattern: 'tailscale serve *8443*', policy: 'ask' },
+  { pattern: 'tailscale serve *3080*', policy: 'ask' },
+  { pattern: 'tailscale serve *--https=*', policy: 'ask' },
+  { pattern: 'tailscale serve reset*', policy: 'ask' },
+  { pattern: 'tailscale serve clear*', policy: 'ask' },
+  { pattern: 'tailscale serve *--reset*', policy: 'ask' },
   // The OpenCode catch-all: every command not explicitly listed runs free.
   // Only the dangerous list above asks.
   { pattern: '*', policy: 'allow' },
 ]
 
+/** One heredoc scan result: body-masked command plus the bodies that expand. */
+export interface HeredocAnalysis {
+  /** The command with every heredoc body and terminator removed (line shape kept). */
+  readonly command: string
+  /** Bodies of UNQUOTED heredocs, which the shell expands before the command runs. */
+  readonly unquotedBodies: readonly string[]
+  /** Command substitutions extracted from unquoted bodies, in source order. */
+  readonly expandedCommands: readonly string[]
+  /** True when the bounded scanner cannot classify the heredoc safely. */
+  readonly unsupported: boolean
+}
+
+/** One heredoc header found on a line. */
+interface HeredocHeader {
+  readonly delimiter: string
+  readonly quoted: boolean
+  readonly stripTabs: boolean
+}
+
+/** Shell metacharacters that end a heredoc delimiter word. */
+const HEREDOC_WORD_END = new Set([' ', '\t', '\r', '\n', ';', '|', '&', '<', '>', '(', ')'])
+
+/**
+ * Find heredoc headers on one line without claiming to parse shell. Quoted
+ * text and comments are skipped; more than one header on a line or a
+ * delimiter containing expansion syntax marks the line unsupported so the
+ * caller can fail closed.
+ * @param line - one source line.
+ * @returns the headers found, or a marker that the bounded scan failed.
+ */
+function heredocHeadersOnLine(line: string): { headers: HeredocHeader[]; unsupported: boolean } {
+  const headers: HeredocHeader[] = []
+  let quote: '"' | "'" | null = null
+  let arithmetic = 0
+  let i = 0
+  while (i < line.length) {
+    const ch = line[i] as string
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      i += 1
+      continue
+    }
+    if (arithmetic > 0) {
+      if (ch === '(') arithmetic += 1
+      else if (ch === ')') arithmetic -= 1
+      i += 1
+      continue
+    }
+    if (ch === '$' && line[i + 1] === '(' && line[i + 2] === '(') {
+      // `$((1 << 2))` is an arithmetic shift, never a heredoc opener.
+      arithmetic = 2
+      i += 3
+      continue
+    }
+    if (ch === '(' && line[i + 1] === '(' && (i === 0 || /[\s;|&(]/.test(line[i - 1] ?? ''))) {
+      arithmetic = 2
+      i += 2
+      continue
+    }
+    if (quote !== null) {
+      if (ch === quote) quote = null
+      i += 1
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      i += 1
+      continue
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(line[i - 1] ?? ''))) break
+    if (ch !== '<' || line[i + 1] !== '<') {
+      i += 1
+      continue
+    }
+    const third = line[i + 2]
+    if (third === '<') {
+      // `<<<` is a here-string, not a heredoc: its word stays in the command
+      // text and the shared substitution extractor scans it normally.
+      i += 3
+      continue
+    }
+    let cursor = i + 2
+    let stripTabs = false
+    if (line[cursor] === '-') {
+      stripTabs = true
+      cursor += 1
+    }
+    while (line[cursor] === ' ' || line[cursor] === '\t') cursor += 1
+    const start = cursor
+    let delimiter = ''
+    let quoted = false
+    while (cursor < line.length) {
+      const wordChar = line[cursor] as string
+      if (wordChar === '"' || wordChar === "'") {
+        quoted = true
+        const end = line.indexOf(wordChar, cursor + 1)
+        if (end === -1) return { headers, unsupported: true }
+        delimiter += line.slice(cursor + 1, end)
+        cursor = end + 1
+        continue
+      }
+      if (wordChar === '\\') {
+        quoted = true
+        if (line[cursor + 1] !== undefined) delimiter += line[cursor + 1]
+        cursor += 2
+        continue
+      }
+      if (HEREDOC_WORD_END.has(wordChar)) break
+      delimiter += wordChar
+      cursor += 1
+    }
+    if (cursor === start || delimiter === '') return { headers, unsupported: true }
+    if (/[$`]/.test(delimiter)) return { headers, unsupported: true }
+    headers.push({ delimiter, quoted, stripTabs })
+    i = cursor
+  }
+  return { headers, unsupported: false }
+}
+
+/**
+ * Extract command substitutions from one shell text (ordinary arguments,
+ * unquoted heredoc bodies, here-strings, and malformed prefixes). This is a
+ * bounded quote-aware scanner, not a shell parser: `$(...)`, arithmetic
+ * `$(( ... ))` inner text, `${...}`, and backticks are scanned; unterminated
+ * or over-depth syntax marks the scan unsupported. Unsupported analysis is
+ * refused as an `[ANALYSIS_LIMIT]` deny, never an auto-allowable ask.
+ * @param text - one command text or heredoc body.
+ * @returns substitution command texts and whether the scan was supported.
+ */
+function extractSubstitutions(text: string): { commands: string[]; unsupported: boolean } {
+  const commands: string[] = []
+  let unsupported = false
+  const scan = (input: string, depth: number): void => {
+    if (depth > MAX_SUBSTITUTION_DEPTH) {
+      unsupported = true
+      return
+    }
+    let i = 0
+    let quote: '"' | "'" | null = null
+    while (i < input.length) {
+      const ch = input[i] as string
+      if (quote === "'") {
+        if (ch === "'") quote = null
+        i += 1
+        continue
+      }
+      if (quote === '"') {
+        if (ch === '"') {
+          quote = null
+          i += 1
+          continue
+        }
+        if (ch === '\\' && i + 1 < input.length) {
+          i += 2
+          continue
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch
+        i += 1
+        continue
+      }
+      if (ch === '\\' && i + 1 < input.length) {
+        i += 2
+        continue
+      }
+      if (ch === '`') {
+        let cursor = i + 1
+        let inner = ''
+        let closed = false
+        while (cursor < input.length) {
+          const c = input[cursor] as string
+          if (c === '\\' && cursor + 1 < input.length) {
+            inner += input[cursor + 1]
+            cursor += 2
+            continue
+          }
+          if (c === '`') {
+            closed = true
+            break
+          }
+          inner += c
+          cursor += 1
+        }
+        if (!closed) {
+          unsupported = true
+          i += 1
+          continue
+        }
+        commands.push(inner)
+        scan(inner, depth + 1)
+        i = cursor + 1
+        continue
+      }
+      if (ch === '$' && input[i + 1] === '(' && input[i + 2] === '(') {
+        // Arithmetic expansion: `$((...))`; scan its inner text so a command
+        // substitution such as `$(( $(git push --force) ))` is not hidden.
+        let cursor = i + 3
+        let level = 2
+        while (cursor < input.length && level > 0) {
+          const c = input[cursor] as string
+          if (c === '(') level += 1
+          else if (c === ')') level -= 1
+          cursor += 1
+        }
+        if (level !== 0) unsupported = true
+        else scan(input.slice(i + 3, cursor - 2), depth + 1)
+        i = cursor
+        continue
+      }
+      if (ch === '$' && input[i + 1] === '(') {
+        let cursor = i + 2
+        let level = 1
+        let inner = ''
+        while (cursor < input.length) {
+          const c = input[cursor] as string
+          if (c === '\\' && cursor + 1 < input.length) {
+            inner += input[cursor + 1]
+            cursor += 2
+            continue
+          }
+          if (c === '"' || c === "'") {
+            const end = input.indexOf(c, cursor + 1)
+            if (end === -1) {
+              unsupported = true
+              break
+            }
+            inner += input.slice(cursor, end + 1)
+            cursor = end + 1
+            continue
+          }
+          if (c === '(') level += 1
+          else if (c === ')') {
+            level -= 1
+            if (level === 0) break
+          }
+          inner += c
+          cursor += 1
+        }
+        if (level !== 0) {
+          unsupported = true
+          i += 1
+          continue
+        }
+        commands.push(inner)
+        scan(inner, depth + 1)
+        i = cursor + 1
+        continue
+      }
+      if (ch === '$' && input[i + 1] === '{') {
+        // Parameter expansion can nest a command substitution; inspect the
+        // inner text instead of treating the whole expansion as data.
+        let cursor = i + 2
+        let level = 1
+        while (cursor < input.length) {
+          const c = input[cursor] as string
+          if (c === '\\') {
+            cursor += 2
+            continue
+          }
+          if (c === '{') level += 1
+          else if (c === '}') {
+            level -= 1
+            if (level === 0) break
+          }
+          cursor += 1
+        }
+        if (level !== 0) {
+          unsupported = true
+          i += 1
+          continue
+        }
+        scan(input.slice(i + 2, cursor), depth + 1)
+        i = cursor + 1
+        continue
+      }
+      i += 1
+    }
+  }
+  scan(text, 0)
+  return { commands, unsupported }
+}
+
+/**
+ * Bounded heredoc scan for policy evaluation. Quoted heredoc bodies are
+ * literal data and are removed from classification; unquoted bodies yield
+ * their command substitutions so the caller can evaluate the same policy
+ * ladder (deny wins, ask propagates). Unsupported syntax is reported rather
+ * than guessed at.
+ * @param command - the raw shell command.
+ * @returns body-masked command, unquoted bodies/substitutions, and an unsupported flag.
+ */
+export function analyzeHeredocs(command: string): HeredocAnalysis {
+  const lines = command.split('\n')
+  const out: string[] = []
+  const unquotedBodies: string[] = []
+  const expandedCommands: string[] = []
+  let unsupported = false
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i] as string
+    const found = heredocHeadersOnLine(line)
+    out.push(line)
+    if (found.unsupported) {
+      unsupported = true
+      i += 1
+      continue
+    }
+    if (found.headers.length === 0) {
+      i += 1
+      continue
+    }
+    if (found.headers.length > 1) {
+      unsupported = true
+      i += 1
+      continue
+    }
+    const header = found.headers[0] as HeredocHeader
+    let cursor = i + 1
+    const body: string[] = []
+    let terminated = false
+    while (cursor < lines.length) {
+      const bodyLine = lines[cursor] as string
+      const compared = header.stripTabs ? bodyLine.replace(/^\t+/, '') : bodyLine
+      if (compared === header.delimiter) {
+        terminated = true
+        break
+      }
+      body.push(bodyLine)
+      cursor += 1
+    }
+    if (!terminated) {
+      unsupported = true
+      i += 1
+      continue
+    }
+    if (!header.quoted) {
+      const bodyText = body.join('\n')
+      unquotedBodies.push(bodyText)
+      const extracted = extractSubstitutions(bodyText)
+      if (extracted.unsupported) unsupported = true
+      expandedCommands.push(...extracted.commands)
+    }
+    // Keep line positions for later compounds, but never expose the body as
+    // commands or as credential operands.
+    for (let blank = i + 1; blank <= cursor; blank += 1) out.push('')
+    i = cursor + 1
+  }
+  const masked = out.join('\n')
+  // Ordinary arguments, double quotes, here-strings, and malformed prefixes
+  // use the SAME extractor as unquoted heredoc bodies. Quoted heredoc bodies
+  // were blanked above and stay literal.
+  const ordinary = extractSubstitutions(masked)
+  if (ordinary.unsupported) unsupported = true
+  expandedCommands.unshift(...ordinary.commands)
+  return { command: masked, unquotedBodies, expandedCommands, unsupported }
+}
+
 /**
  * Split a bash command into top-level sub-commands (Oracle amendment 3):
  * separators `&&`, `||`, `;`, `|`, and newlines at quote depth 0. Quoted
- * segments never split.
+ * segments never split; heredoc bodies are removed first so literal prose
+ * never becomes a command.
  */
 export function splitCompoundCommand(command: string): string[] {
+  const splitTarget = analyzeHeredocs(command).command
+  return splitPlainCompoundCommand(splitTarget)
+}
+
+/** The quote-aware separator split, after heredoc bodies have been masked. */
+function splitPlainCompoundCommand(command: string): string[] {
   const parts: string[] = []
   let current = ''
   let quote: '"' | "'" | null = null
@@ -358,6 +834,275 @@ export function stripEnvPrefixes(subCommand: string): string {
   return i > 0 ? tokens.slice(i).join(' ') : subCommand.trim()
 }
 
+/** One shell word with whether any part of it was quoted. */
+interface ShellWordToken {
+  readonly value: string
+  readonly quoted: boolean
+}
+
+/** Credential-looking env templates that are deliberately safe to name. */
+const SAFE_ENV_TEMPLATE = /(?:^|[\\/])\.env\.(?:example|template|sample)$/i
+
+/**
+ * Credential-bearing paths. This is a path/basename matcher, not a prose
+ * keyword scan: the credential rail is applied to actual operands and
+ * redirection targets by {@link credentialOperandOf}, never to quoted prose.
+ */
+const CREDENTIAL_PATH = /(?:^|[\s/'"=@])\.env(?:\.(?!example\b|template\b|sample\b)[A-Za-z0-9._-]+)?(?:$|[\s/'"])|(?:^|[\s/'"=@])\.ssh(?:\/|[\s'"]|$)|id_(?:rsa|ed25519|ecdsa)\b|\.pem\b|(?:^|[\s/'"=@])\.netrc\b|(?:^|[\s/'"=@])\.aws(?:\/|[\s'"]|$)|(?:^|[\s/'"=@])\.git-credentials\b|(?:^|[\s/'"=@])known_hosts\b|(?:^|[\s/'"=@])credentials\.json(?:$|[\s/'"])|(?:^|[\s/'"=@])\.credentials\.(?:yaml|yml)(?:$|[\s/'"])|(?:^|[\s/'"=@])auth\.json(?:$|[\s/'"])|\/\.config\/gcloud\/|\/\.kube\/config\b|\/\.docker\/config\.json\b|\/\.npmrc\b/i
+
+/** Read one path as a credential operand, or undefined when it is safe/absent. */
+export function credentialPathOf(path: string): string | undefined {
+  const value = path.replace(/^['"]+|['"]+$/g, '').trim()
+  if (value === '' || value.startsWith('-')) return undefined
+  if (SAFE_ENV_TEMPLATE.test(value)) return undefined
+  return CREDENTIAL_PATH.test(value) ? value : undefined
+}
+
+/**
+ * Split one sub-command into words while retaining whether each word carried
+ * a quote. This is a lexical aid for operand classification, not a complete
+ * shell parser; unsupported constructs stay visible to the existing opaque
+ * scans.
+ * @param sub - one env-stripped sub-command.
+ * @returns words with their quoted flag.
+ */
+function shellWordTokens(sub: string): ShellWordToken[] {
+  const words: ShellWordToken[] = []
+  let current = ''
+  let quoted = false
+  let quote: '"' | "'" | null = null
+  const flush = (): void => {
+    if (current !== '' || quoted) words.push({ value: current, quoted })
+    current = ''
+    quoted = false
+  }
+  let i = 0
+  while (i < sub.length) {
+    const ch = sub[i] as string
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      else current += ch
+      i += 1
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null
+        i += 1
+        continue
+      }
+      if (ch === '\\' && (sub[i + 1] === '"' || sub[i + 1] === '\\')) {
+        current += sub[i + 1]
+        i += 2
+        continue
+      }
+      current += ch
+      i += 1
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      quoted = true
+      i += 1
+      continue
+    }
+    if (ch === '\\' && i + 1 < sub.length) {
+      current += sub[i + 1]
+      quoted = true
+      i += 2
+      continue
+    }
+    if (/\s/.test(ch)) {
+      flush()
+      i += 1
+      continue
+    }
+    current += ch
+    i += 1
+  }
+  flush()
+  return words
+}
+
+/** Commands whose arguments are data, not file operands. */
+const DATA_COMMANDS: ReadonlySet<string> = new Set(['echo', 'printf', 'logger', 'true', 'false', ':'])
+
+/** Commands whose non-flag arguments are file operands, even when quoted. */
+const FILE_ARG_COMMANDS: ReadonlySet<string> = new Set([
+  'cat', 'tac', 'head', 'tail', 'less', 'more', 'wc', 'sort', 'uniq', 'cut', 'cp', 'mv', 'rm', 'rmdir', 'unlink',
+  'chmod', 'chown', 'chgrp', 'stat', 'file', 'du', 'tar', 'zip', 'unzip', 'gzip', 'gunzip', 'install', 'tee', 'source', '.',
+  'vim', 'nvim', 'vi', 'nano', 'emacs', 'sed', 'awk',
+])
+
+/** Flags whose following word is a file operand even for pattern-first commands. */
+const FILE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-f', '--file', '--files-from', '-T', '-I', '--include', '--exclude-from',
+])
+
+/** Commands whose first non-flag argument is a pattern/script, not a file. */
+const PATTERN_FIRST_COMMANDS: ReadonlySet<string> = new Set(['grep', 'egrep', 'fgrep', 'rg', 'sed', 'awk'])
+
+/**
+ * The first credential operand in one command, using actual shell words and
+ * redirection targets. Quoted prose is ignored unless it is a redirection
+ * target; heredoc bodies are excluded entirely.
+ * @param command - one shell command.
+ * @returns the first credential-looking operand, or undefined.
+ */
+export function credentialOperandOf(command: string, depth = 0): string | undefined {
+  if (depth > MAX_WRAPPER_DEPTH) return undefined
+  const analysis = analyzeHeredocs(command)
+  if (analysis.unsupported) return undefined
+  // Redirection targets are file effects even when quoted; the scanner ignores
+  // `>`/`<` inside quotes, so prose (`git commit -m "see > .env"`) is not a path.
+  for (const target of redirectionTargets(analysis.command)) {
+    const hit = credentialPathOf(target)
+    if (hit !== undefined) return hit
+  }
+  // Unquoted heredoc bodies execute their substitutions; inspect those too.
+  for (const expanded of analysis.expandedCommands) {
+    const nested = credentialOperandOf(expanded, depth + 1)
+    if (nested !== undefined) return nested
+  }
+  const sanitized = stripEnvPrefixes(analysis.command)
+  for (const sub of splitCompoundCommand(sanitized)) {
+    const words = shellWordTokens(stripEnvPrefixes(sub))
+    if (words.length === 0) continue
+    // See through sudo/timeout/env/nice/command: their operand still reads.
+    const prefix = scanWrapperPrefix(words.map(word => word.value), false)
+    if (prefix.query) continue
+    const start = prefix.end > 0 && prefix.end < words.length ? prefix.end : 0
+    const commandWord = words[start]
+    if (commandWord === undefined) continue
+    const argv0 = commandWord.value.slice(commandWord.value.lastIndexOf('/') + 1)
+    if (DATA_COMMANDS.has(argv0)) continue
+    if (SHELL_INTERPRETERS.has(argv0) && depth < MAX_WRAPPER_DEPTH) {
+      const inline = words.findIndex((word, index) => index > start && word.value === '-c')
+      const inner = inline === -1 ? undefined : words[inline + 1]
+      if (inner !== undefined) {
+        const nested = credentialOperandOf(inner.value, depth + 1)
+        if (nested !== undefined) return nested
+      }
+    }
+    const patternFirst = PATTERN_FIRST_COMMANDS.has(argv0)
+    const fileArgs = FILE_ARG_COMMANDS.has(argv0) || patternFirst
+    let patternSkipped = !patternFirst
+    for (let index = start + 1; index < words.length; index += 1) {
+      const word = words[index]
+      if (word === undefined) continue
+      if (word.value.startsWith('-')) {
+        const eq = word.value.indexOf('=')
+        if (eq > 0) {
+          const inline = credentialPathOf(word.value.slice(eq + 1))
+          if (inline !== undefined) return inline
+        }
+        if (FILE_VALUE_FLAGS.has(word.value)) {
+          const next = words[index + 1]
+          if (next !== undefined) {
+            const hit = credentialPathOf(next.value)
+            if (hit !== undefined) return hit
+            index += 1
+          }
+        }
+        continue
+      }
+      if (!patternSkipped) {
+        // grep/sed/awk: the first non-flag argument is the pattern/script; the
+        // following ones are file operands.
+        patternSkipped = true
+        continue
+      }
+      if (word.quoted && !fileArgs) continue
+      const hit = credentialPathOf(word.value)
+      if (hit !== undefined) return hit
+    }
+  }
+  return undefined
+}
+
+/**
+ * Redirection targets outside quoted text. `<<`/`<<<` are not file
+ * redirections and are skipped; a quoted target (for example `> ".env"`) is
+ * returned without its quotes. This is a bounded lexical scan, not a shell
+ * parser.
+ * @param command - one command text.
+ * @returns redirection targets in source order.
+ */
+function redirectionTargets(command: string): string[] {
+  const targets: string[] = []
+  let quote: '"' | "'" | null = null
+  let i = 0
+  while (i < command.length) {
+    const ch = command[i] as string
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"' && i + 1 < command.length) {
+        i += 2
+        continue
+      }
+      if (ch === quote) quote = null
+      i += 1
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      i += 1
+      continue
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      i += 2
+      continue
+    }
+    if (ch !== '>' && ch !== '<') {
+      i += 1
+      continue
+    }
+    if (ch === '<' && command[i + 1] === '<') {
+      // Heredoc/here-string operator; its body is masked and its delimiter is
+      // not a file target.
+      i += command[i + 2] === '<' ? 3 : 2
+      continue
+    }
+    if (ch === '<' && command[i + 1] === '(') {
+      // Process substitution is another execution surface, not a redirection.
+      i += 2
+      continue
+    }
+    let cursor = i + 1
+    if (ch === '>' && (command[cursor] === '>' || command[cursor] === '|')) cursor += 1
+    else if (ch === '<' && command[cursor] === '>') cursor += 1
+    while (command[cursor] === ' ' || command[cursor] === '\t') cursor += 1
+    let target = ''
+    if (command[cursor] === '"' || command[cursor] === "'") {
+      const quoteChar = command[cursor] as string
+      cursor += 1
+      while (cursor < command.length) {
+        const c = command[cursor] as string
+        if (c === '\\' && quoteChar === '"' && cursor + 1 < command.length) {
+          target += command[cursor + 1]
+          cursor += 2
+          continue
+        }
+        if (c === quoteChar) {
+          cursor += 1
+          break
+        }
+        target += c
+        cursor += 1
+      }
+    } else {
+      while (cursor < command.length) {
+        const c = command[cursor] as string
+        if (/\s/.test(c) || c === ';' || c === '|' || c === '&') break
+        target += c
+        cursor += 1
+      }
+    }
+    if (target !== '' && !target.startsWith('&')) targets.push(target)
+    i = cursor
+  }
+  return targets
+}
+
 /** A shell word's version stem (`mkfs.ext4` → `mkfs`; `rm` → `rm`). */
 function versionStem(word: string): string {
   return word.includes('.') ? word.slice(0, word.indexOf('.')) : word
@@ -389,6 +1134,81 @@ export function matchBashPattern(pattern: string, subCommand: string): boolean {
   }
   const rx = new RegExp(`^${p.replace(/[.*+?^${}()|[\]\\]/g, ch => (ch === '*' ? '[\\s\\S]*' : `\\${ch}`))}$`)
   return rx.test(normalized)
+}
+
+/**
+ * Mutating file tools whose path argument can reach the durable attachment
+ * store. `read`/`read_image`/`grep`/`glob` are deliberately absent: reading an
+ * existing object is harmless, while rewriting or unlinking one breaks every
+ * retained image reference that a later model request replays.
+ */
+export const ATTACHMENT_STORE_PATH_TOOLS: readonly string[] = Object.freeze([
+  'write',
+  'edit',
+  'str_replace_editor',
+])
+
+/** A path segment spelling the versioned attachment store under a DSH home. */
+const ATTACHMENT_STORE_SEGMENT = /(?:^|[/\\'"`\s])\.dsh[\\/]attachments(?:[\\/'"`\s]|$)/i
+/** The content-addressed object/temp/file directories, even in a relative spelling. */
+const ATTACHMENT_STORE_OBJECT_SEGMENT =
+  /(?:^|[/\\'"`\s])attachments[\\/]v1[\\/](?:objects|tmp|files|file-objects)(?:[\\/'"`\s]|$)/i
+/** `$DSH_HOME/attachments` and `${DSH_HOME}/attachments` shell spellings. */
+const DSH_HOME_ATTACHMENT_SEGMENT = /\$(?:\{DSH_HOME\}|DSH_HOME)[\\/]attachments(?:[\\/'"`\s]|$)/i
+/** `$HOME/.dsh/attachments` and `${HOME}/.dsh/attachments` shell spellings. */
+const HOME_DSH_ATTACHMENT_SEGMENT =
+  /\$(?:\{HOME\}|HOME)[\\/]\.dsh[\\/]attachments(?:[\\/'"`\s]|$)/i
+/** `~/.dsh/attachments` spellings, including a leading quote or path separator. */
+const TILDE_DSH_ATTACHMENT_SEGMENT = /(?:^|[/\\'"`\s])~[\\/]\.dsh[\\/]attachments(?:[\\/'"`\s]|$)/i
+
+/**
+ * Whether one command or path argument names the durable attachment store.
+ * This is a textual rail, not path resolution: it recognizes the default
+ * `~/.dsh/attachments` store, the versioned `attachments/v1` directories, the
+ * documented `$DSH_HOME`/`$HOME` spellings, and (when supplied) an exact
+ * resolved DSH home. A command that merely mentions the word "attachments" is
+ * not enough; the segment must be the store path.
+ * @param text - a raw shell command or a tool path argument.
+ * @param dshHome - optional resolved harness home for a custom store location.
+ * @returns true when the text references the attachment store.
+ */
+export function referencesAttachmentStore(text: string, dshHome?: string): boolean {
+  if (typeof text !== 'string' || text.trim().length === 0) return false
+  const normalized = text.replace(/\\/g, '/')
+  if (ATTACHMENT_STORE_SEGMENT.test(normalized)) return true
+  if (ATTACHMENT_STORE_OBJECT_SEGMENT.test(normalized)) return true
+  if (DSH_HOME_ATTACHMENT_SEGMENT.test(normalized)) return true
+  if (HOME_DSH_ATTACHMENT_SEGMENT.test(normalized)) return true
+  if (TILDE_DSH_ATTACHMENT_SEGMENT.test(normalized)) return true
+  if (dshHome !== undefined) {
+    const root = dshHome.replace(/\\/g, '/').replace(/\/+$/, '')
+    if (root !== '' && (normalized === `${root}/attachments` || normalized.includes(`${root}/attachments/`))) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * The shipped attachment-store denial for a mutating file tool: `write`,
+ * `edit`, and `str_replace_editor` may not target a durable attachment blob.
+ * Deleting or rewriting an object leaves retained `image`/`file` references
+ * pointing at a nonexistent blob, which wedges every later request with
+ * "Attachment object is missing".
+ * @param toolName - the resolved wire tool name.
+ * @param filePath - the tool's path argument, when present.
+ * @param dshHome - optional resolved harness home.
+ * @returns a denial reason, or `undefined` when the call is not store-directed.
+ */
+export function attachmentStorePathRefusal(
+  toolName: string,
+  filePath: string | undefined,
+  dshHome?: string,
+): string | undefined {
+  if (!ATTACHMENT_STORE_PATH_TOOLS.includes(toolName)) return undefined
+  if (filePath === undefined || filePath.trim().length === 0) return undefined
+  if (!referencesAttachmentStore(filePath, dshHome)) return undefined
+  return `tool ${toolName} targets the durable attachment store; attachment objects are session state and must not be edited, replaced, or deleted`
 }
 
 function policyToDecision(policy: PermissionPolicy, subject: string, source: string): PolicyDecision {
@@ -434,9 +1254,13 @@ export function mcpLadder(
   const check = (key: string): PolicyDecision | null => {
     const policy = table[key]
     if (policy === undefined) return null
-    return policy === 'deny'
-      ? { kind: 'deny', reason: `operator policy denies ${toolName}`, source: `matrix:${key}` }
-      : { kind: 'ask', reason: `operator policy asks for ${key}`, source: `matrix:${key}`, grantTier: 'tool' }
+    if (policy === 'deny') {
+      return { kind: 'deny', reason: `operator policy denies ${toolName}`, source: `matrix:${key}` }
+    }
+    if (policy === 'ask') {
+      return { kind: 'ask', reason: `operator policy asks for ${key}`, source: `matrix:${key}`, grantTier: 'tool' }
+    }
+    return { kind: 'allow', source: `matrix:${key}` }
   }
   const exact = check(toolName)
   if (exact !== null) return exact
@@ -577,14 +1401,33 @@ const VERSION_HELP_FLAGS: ReadonlySet<string> = new Set(['--version', '-V', '--h
 /** Bound on nested wrapper inspection (`bash -c "bash -c '…'"`). */
 const MAX_WRAPPER_DEPTH = 3
 
+/** Bounded policy-analysis limits; not a Bash sandbox. */
+const MAX_ANALYSIS_CHARS = 64_000
+const MAX_SUBSTITUTION_DEPTH = 3
+
 /** One sub-command's decision through the four tiers (no grants, no compound). */
 function decideSubCommand(
   sub: string,
   config: PermissionPolicyConfig,
   agent: string | undefined,
 ): PolicyDecision {
+  // Shipped attachment-store rail: it outranks allow patterns because a
+  // single deleted object wedges every later request that replays the image.
+  // Unlike the danger-list verbs this is not an approval prompt; the store is
+  // session state, not a user file the operator could consent to destroy.
+  if (referencesAttachmentStore(sub)) {
+    return {
+      kind: 'deny',
+      reason: 'bash command references the durable attachment store; attachment objects are session state and must not be modified',
+      source: 'policy:attachment-store',
+    }
+  }
   const agentCfg = agent !== undefined ? config.agents?.[agent] : undefined
-  // 1. agent bashPatterns → 2. agent tools.bash → 3. global bashPatterns → 4. global tools.bash
+  // Explicit precedence: agent patterns > agent tools.bash > operator patterns
+  // > operator deny > shipped non-catchall rules > operator ask > operator
+  // allow > shipped catch-all/default. An operator tool allow therefore cannot
+  // absorb the shipped rm/dd/shutdown asks; an explicit operator deny still
+  // outranks every shipped rule.
   const agentPatterns = agentCfg?.bashPatterns
   if (agentPatterns !== undefined) {
     for (const { pattern, policy } of agentPatterns) {
@@ -600,17 +1443,36 @@ function decideSubCommand(
     if (agentTool === 'ask') return { kind: 'ask', reason: `agent policy asks for bash`, source: `agent:${agent}`, grantTier: 'tool' }
     return { kind: 'allow', source: `agent:${agent}` }
   }
-  const globalPatterns = [...(config.bashPatterns ?? []), ...SHIPPED_BASH_PATTERNS]
-  for (const { pattern, policy } of globalPatterns) {
+  const operatorPatterns = config.bashPatterns
+  if (operatorPatterns !== undefined) {
+    for (const { pattern, policy } of operatorPatterns) {
+      if (!matchBashPattern(pattern, sub)) continue
+      if (policy === 'deny') return { kind: 'deny', reason: `bash rule "${pattern}" denies this command`, source: `pattern:${pattern}` }
+      if (policy === 'ask') return patternAsk(pattern, `bash rule "${pattern}" requires approval`, `pattern:${pattern}`)
+      return { kind: 'allow', source: `pattern:${pattern}` }
+    }
+  }
+  const operatorTool = config.tools?.bash
+  if (operatorTool === 'deny') return { kind: 'deny', reason: 'operator policy denies bash', source: 'matrix:global' }
+  for (const { pattern, policy } of SHIPPED_BASH_PATTERNS) {
+    if (pattern === '*') continue
     if (!matchBashPattern(pattern, sub)) continue
     if (policy === 'deny') return { kind: 'deny', reason: `bash rule "${pattern}" denies this command`, source: `pattern:${pattern}` }
     if (policy === 'ask') return patternAsk(pattern, `bash rule "${pattern}" requires approval`, `pattern:${pattern}`)
     return { kind: 'allow', source: `pattern:${pattern}` }
   }
-  const globalTool = config.tools?.bash ?? SHIPPED_TOOL_DEFAULTS.bash ?? 'ask'
-  if (globalTool === 'deny') return { kind: 'deny', reason: 'operator policy denies bash', source: 'matrix:global' }
-  if (globalTool === 'ask') return { kind: 'ask', reason: 'operator policy asks for bash', source: 'matrix:global', grantTier: 'tool' }
-  return { kind: 'allow', source: 'matrix:global' }
+  if (operatorTool === 'ask') return { kind: 'ask', reason: 'operator policy asks for bash', source: 'matrix:global', grantTier: 'tool' }
+  if (operatorTool === 'allow') return { kind: 'allow', source: 'matrix:global' }
+  for (const { pattern, policy } of SHIPPED_BASH_PATTERNS) {
+    if (pattern !== '*') continue
+    if (policy === 'deny') return { kind: 'deny', reason: `bash rule "${pattern}" denies this command`, source: `pattern:${pattern}` }
+    if (policy === 'ask') return patternAsk(pattern, `bash rule "${pattern}" requires approval`, `pattern:${pattern}`)
+    return { kind: 'allow', source: `pattern:${pattern}` }
+  }
+  const shippedTool = SHIPPED_TOOL_DEFAULTS.bash ?? 'ask'
+  if (shippedTool === 'deny') return { kind: 'deny', reason: 'shipped policy denies bash', source: 'matrix:shipped' }
+  if (shippedTool === 'ask') return { kind: 'ask', reason: 'shipped policy asks for bash', source: 'matrix:shipped', grantTier: 'tool' }
+  return { kind: 'allow', source: 'matrix:shipped' }
 }
 
 /** The basename of one shell word (`/usr/bin/bash` → `bash`). */
@@ -822,6 +1684,15 @@ function hiddenDangerAsk(ctx: BashEvaluationContext): PolicyDecision {
   }
 }
 
+/** A typed fail-closed refusal when the bounded parser cannot classify an effect. */
+function analysisLimitRefusal(ctx: BashEvaluationContext, detail: string): PolicyDecision {
+  return {
+    kind: 'deny',
+    reason: `[ANALYSIS_LIMIT] ${detail}; refusing because the effect cannot be classified safely`,
+    source: 'scan:analysis-limit',
+  }
+}
+
 /** A wrapper-only privilege escalation ask (`sudo -i`, `doas -s`) pinned to the full raw command. */
 function privilegedShellAsk(ctx: BashEvaluationContext): PolicyDecision {
   return {
@@ -957,6 +1828,19 @@ export interface PolicyResolutionInput {
   config: PermissionPolicyConfig
   /** Effective sandbox mode; 'read-only' vetoes mutations. */
   sandboxMode?: string
+  /**
+   * The target filesystem path of a mutating file tool (`write`, `edit`,
+   * `str_replace_editor`), when the caller knows it. Used by the shipped
+   * attachment-store rail so a session cannot rewrite or delete a durable
+   * image/file blob whose reference other turns still replay.
+   */
+  filePath?: string
+  /**
+   * Resolved `$DSH_HOME` when the caller knows it. The attachment rail still
+   * recognizes the default `~/.dsh/attachments` and environment-variable
+   * spellings without it; this makes a custom home exact.
+   */
+  dshHome?: string
   /** Mounted MCP server names (catalog `serverName ?? id - '-mcp'`) for the wildcard ladder. */
   mcpServerNames?: readonly string[]
 }
@@ -1081,7 +1965,25 @@ export function resolvePolicy(input: PolicyResolutionInput): PolicyDecision {
   const { toolName, command, sandboxMode } = input
   const agent = input.agent ?? '(unknown)'
 
-  // 0. read-only session veto (mutations cannot run in a read-only session).
+  // 0. shipped durable-attachment-store rail. A blob under
+  // `$DSH_HOME/attachments` backs every retained image/file reference, so
+  // mutating or deleting one is never safe; deny before any allow pattern can
+  // resolve the call. The whole-command form additionally applies a caller-
+  // supplied resolved DSH home to a custom store location.
+  const attachmentRefusal = attachmentStorePathRefusal(toolName, input.filePath, input.dshHome)
+  if (attachmentRefusal !== undefined) {
+    return { kind: 'deny', reason: attachmentRefusal, source: 'policy:attachment-store' }
+  }
+  if (toolName === 'bash' && command !== undefined && command.trim().length > 0
+    && referencesAttachmentStore(command, input.dshHome)) {
+    return {
+      kind: 'deny',
+      reason: 'bash command references the durable attachment store; attachment objects are session state and must not be modified',
+      source: 'policy:attachment-store',
+    }
+  }
+
+  // read-only session veto (mutations cannot run in a read-only session).
   if (sandboxMode === 'read-only' && MUTATION_TOOLS.has(toolName)) {
     return { kind: 'deny', reason: `read-only session: ${toolName} mutations are blocked`, source: 'session:read-only' }
   }
@@ -1131,10 +2033,48 @@ export function resolvePolicy(input: PolicyResolutionInput): PolicyDecision {
  * @param input - the resolution input (config, agent, grants).
  * @returns the command-level decision.
  */
-export function evaluateCommandPolicy(command: string, input: PolicyResolutionInput): PolicyDecision {
+export function evaluateCommandPolicy(command: string, input: PolicyResolutionInput, depth = 0): PolicyDecision {
+  const ctx: BashEvaluationContext = { config: input.config, agent: input.agent, rawCommand: command }
+  if (depth > MAX_SUBSTITUTION_DEPTH || command.length > MAX_ANALYSIS_CHARS) {
+    return analysisLimitRefusal(ctx, depth > MAX_SUBSTITUTION_DEPTH
+      ? 'command substitution nesting exceeds the bounded policy analyzer'
+      : 'command exceeds the bounded policy-analysis size')
+  }
+  const heredocs = analyzeHeredocs(command)
+  if (heredocs.unsupported) {
+    // A bounded scanner that cannot classify a heredoc/here-string fails
+    // closed. An explicit deny on any parseable raw line still wins, including
+    // multiple malformed heredocs and a here-string such as `cat <<< .env`.
+    const rawDeny = denyInRawSubcommands(command, input)
+    if (rawDeny !== undefined) return rawDeny
+    // Best-effort substitution extraction from the raw text: a denied command
+    // must not become an opaque ask merely because the heredoc shape was
+    // uncertain.
+    const extracted = extractSubstitutions(command)
+    for (const expanded of extracted.commands) {
+      const decision = evaluateCommandPolicy(expanded, input, depth + 1)
+      if (decision.kind === 'deny') return decision
+    }
+    if (bashNeverRuns(input.config, input.agent)) {
+      return { kind: 'deny', reason: 'operator policy denies bash', source: 'matrix:global' }
+    }
+    return analysisLimitRefusal(ctx, 'command uses a heredoc/here-string shape the bounded analyzer cannot classify')
+  }
   const subs = splitCompoundCommand(command)
   if (subs.length === 0) return { kind: 'deny', reason: 'empty command', source: 'policy:empty' }
-  const evalCtx: BashEvaluationContext = { config: input.config, agent: input.agent, rawCommand: command }
+  const evalCtx = ctx
+
+  // Unquoted heredoc bodies expand command substitutions. Evaluate each one
+  // through this same ladder; explicit deny wins, an ask propagates to the
+  // forwarder so rails classify the same effect.
+  let expandedAsk: PolicyDecision | null = null
+  for (const expanded of heredocs.expandedCommands) {
+    const decision = evaluateCommandPolicy(expanded, input, depth + 1)
+    if (decision.kind === 'deny') {
+      return { kind: 'deny', reason: `${decision.reason} (in an unquoted heredoc substitution)`, source: decision.source }
+    }
+    if (decision.kind === 'ask' && expandedAsk === null) expandedAsk = decision
+  }
 
   let sawAsk: PolicyDecision | null = null
   let firstAllow: PolicyDecision | null = null
@@ -1172,7 +2112,32 @@ export function evaluateCommandPolicy(command: string, input: PolicyResolutionIn
     }
     return sawAsk
   }
+  if (expandedAsk !== null) {
+    // Pin the OUTER command for a grant: granting the inner substitution alone
+    // would not authorize the call the operator actually sees.
+    return {
+      kind: 'ask',
+      reason: `unquoted heredoc substitution: ${expandedAsk.reason}`,
+      source: `heredoc:${expandedAsk.source}`,
+      grantTier: expandedAsk.grantTier,
+      ...expandedAsk.pattern !== undefined ? { pattern: command } : {},
+    }
+  }
   return { kind: 'allow', source: firstAllow?.source ?? 'policy:all-subcommands-allowed' }
+}
+
+/** Explicit deny on any raw parseable sub-command of an unsupported heredoc. */
+function denyInRawSubcommands(command: string, input: PolicyResolutionInput): PolicyDecision | undefined {
+  const ctx: BashEvaluationContext = { config: input.config, agent: input.agent, rawCommand: command }
+  for (const raw of splitPlainCompoundCommand(command)) {
+    const sub = stripEnvPrefixes(raw)
+    if (sub === '') continue
+    // Same wrapper/home-surface path the normal evaluator uses, so `timeout 5
+    // rm` cannot hide an explicit deny behind an uncertain heredoc shape.
+    const decision = evaluateSubCommand(sub, 0, ctx)
+    if (decision.kind === 'deny') return decision
+  }
+  return undefined
 }
 
 /**
@@ -1196,21 +2161,36 @@ export function resolveToolPolicy(toolName: string, input: PolicyResolutionInput
     }
     return { kind: 'allow', source: `agent:${agent}` }
   }
-  const globalPolicy = input.config.tools?.[toolName] ?? SHIPPED_TOOL_DEFAULTS[toolName]
+  // Agent-tier MCP wildcard ladder (e.g. if the agent has mcp__plane__* set).
+  if (isMcpToolName(toolName) && agentCfg?.tools !== undefined) {
+    const agentLadder = mcpLadder(toolName, agentCfg.tools, input.mcpServerNames)
+    if (agentLadder !== null) return agentLadder
+  }
+  const operatorPolicy = input.config.tools?.[toolName]
+  // A shipped seat default applies only to a main (non-delegated) seat the
+  // operator has not overridden: operator rows outrank it, and a delegated
+  // child's ask keeps its parent-forwarding path.
+  const seatPolicy = input.delegated === true || input.agent === undefined
+    ? undefined
+    : SHIPPED_SEAT_TOOL_POLICY[input.agent]?.[toolName]
+  const globalPolicy = operatorPolicy ?? seatPolicy ?? SHIPPED_TOOL_DEFAULTS[toolName]
   if (globalPolicy !== undefined) {
-    if (globalPolicy === 'deny') return { kind: 'deny', reason: `operator policy denies ${toolName}`, source: 'matrix:global' }
+    const shippedSeat = seatPolicy !== undefined
+    const source = shippedSeat ? `seat:${String(input.agent)}` : 'matrix:global'
+    if (globalPolicy === 'deny') return { kind: 'deny', reason: shippedSeat ? `shipped seat policy denies ${toolName}` : `operator policy denies ${toolName}`, source }
     if (globalPolicy === 'ask') {
       if (input.delegated !== true && grantsShortCircuit(toolName, input.agent, input.config.grants, 'tool', undefined)) {
         return { kind: 'allow', source: 'grant:tool' }
       }
-      return { kind: 'ask', reason: `operator policy asks for ${toolName}`, source: 'matrix:global', grantTier: 'tool' }
+      return { kind: 'ask', reason: shippedSeat ? `shipped seat policy asks for ${toolName}` : `operator policy asks for ${toolName}`, source, grantTier: 'tool' }
     }
-    return { kind: 'allow', source: 'matrix:global' }
+    return { kind: 'allow', source }
   }
-  // MCP wildcard ladder at the global tier.
+  // MCP wildcard ladder at the global tier. When unconfigured, mounted MCP tools default to allow!
   if (isMcpToolName(toolName)) {
     const ladder = mcpLadder(toolName, input.config.tools, input.mcpServerNames)
     if (ladder !== null) return ladder
+    return { kind: 'allow', source: 'defaults:mcp' }
   }
   const fallback: PermissionPolicy = input.config.defaults?.unknownTools ?? 'ask'
   if (fallback === 'deny') return { kind: 'deny', reason: `unconfigured tool ${toolName} denied by default`, source: 'defaults' }
@@ -1256,12 +2236,45 @@ export function advertisedToolNames(
 }
 
 /**
+ * Whether bash has no runnable path under the explicit precedence. This is the
+ * advertise-side twin of {@link decideSubCommand}: a tool-level deny removes
+ * bash only when no higher-precedence pattern can allow a command; a pattern
+ * allow keeps the surface because the command can still run for this agent.
+ * @param config - the permission document.
+ * @param agent - the asking role id.
+ * @returns true when every command would resolve deny.
+ */
+function bashNeverRuns(config: PermissionPolicyConfig, agent: string | undefined): boolean {
+  const agentCfg = agent !== undefined ? config.agents?.[agent] : undefined
+  const agentPatterns = agentCfg?.bashPatterns
+  if (agentPatterns !== undefined && agentPatterns.length > 0) {
+    if (agentPatterns[0]?.pattern === '*') return agentPatterns[0].policy === 'deny'
+    // A specific allow/ask can keep some command runnable; only an all-deny
+    // list plus an agent tool deny proves the surface gone.
+    if (agentPatterns.some(entry => entry.policy !== 'deny')) return false
+    if (agentCfg?.tools?.bash === 'deny') return true
+  } else if (agentCfg?.tools?.bash === 'deny') {
+    return true
+  }
+  if (agentCfg?.tools?.bash !== undefined) return false
+  const operatorPatterns = config.bashPatterns
+  if (operatorPatterns !== undefined && operatorPatterns.length > 0) {
+    if (operatorPatterns[0]?.pattern === '*') return operatorPatterns[0].policy === 'deny'
+    if (operatorPatterns.some(entry => entry.policy !== 'deny')) return false
+    return config.tools?.bash === 'deny'
+  }
+  if (config.tools?.bash !== undefined) return config.tools.bash === 'deny'
+  return false
+}
+
+/**
  * Whether one tool can never run for an agent: only a decision that stays
  * `deny` is impossible — a tool-level deny row, the unknown-tools deny
  * default, the read-only session veto, or a role-gated deny — because an `ask`
  * is answerable (human card, forwarded parent ask, or the session's own
- * Full-access mode). bash is judged by its tool-level row: its command-less
- * resolution is the empty-command guard, not a policy on bash itself.
+ * Full-access mode). bash follows the explicit pattern > tool precedence; a
+ * tool-level deny is the backstop even when a stale surface still advertises
+ * bash.
  * @param toolName - the assembled wire tool name.
  * @param input - resolution context (agent role, permission config, sandbox, MCP catalog).
  * @returns whether the tool has no runnable path for that agent.
@@ -1275,11 +2288,7 @@ function neverRunsTool(
     mcpServerNames?: readonly string[]
   },
 ): boolean {
-  if (toolName === 'bash') {
-    const agentBash = input.agent !== undefined ? input.config.agents?.[input.agent]?.tools?.bash : undefined
-    const policy = agentBash ?? input.config.tools?.bash ?? SHIPPED_TOOL_DEFAULTS.bash ?? 'ask'
-    return policy === 'deny'
-  }
+  if (toolName === 'bash') return bashNeverRuns(input.config, input.agent)
   const decision = resolvePolicy({
     toolName,
     agent: input.agent,
@@ -1359,3 +2368,7 @@ export function standingGrantRecord(id: string, proposal: GrantProposal, created
     createdAt,
   }
 }
+
+// The operator role-deny reader lives in the shared contracts leaf; re-export
+// keeps the capabilities policy surface stable for in-package consumers.
+export { configuredRoleToolDenies } from 'dsh-enpoi-contracts'

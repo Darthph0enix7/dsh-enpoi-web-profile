@@ -15,7 +15,7 @@ export interface PreDispatchDecision {
 }
 
 /** The live MCP catalog subset the toggle lookup needs (catalog id → descriptor). */
-export type McpCatalogDefs = Record<string, { serverName?: string } | undefined>
+export type McpCatalogDefs = Record<string, { serverName?: string; managed?: boolean } | undefined>
 
 /** Mounted server names of a catalog (`serverName ?? id minus '-mcp'`). */
 function mountedServerNames(catalog: McpCatalogDefs | undefined): string[] {
@@ -101,12 +101,16 @@ export function evaluateToolCall(
       const toggleKeys = [...new Set(
         [catalogId, `${segment}-mcp`, segment].filter((key): key is string => key !== undefined && key !== ''),
       )]
-      const pulled = catalogId !== undefined && mcpWorld?.has(catalogId) === true
+      // A server owned by the upstream mcp-manager (Settings → MCP) is mounted
+      // by that manager; its tools are always in the allowed world, and the
+      // permission ladder still decides ask/deny for `mcp__<server>__*`.
+      const managed = catalogId !== undefined && mcpCatalog?.[catalogId]?.managed === true
+      const pulled = managed || (catalogId !== undefined && mcpWorld?.has(catalogId) === true)
       if (!pulled && !toggleKeys.some(key => state.mcp[key] === true)) {
         const suite = catalogId ?? `${segment}-mcp`
         return {
           allowed: false,
-          syntheticResult: `[CAPABILITY_DISABLED] MCP Tool suite '${suite}' is disabled by the operator (capabilities.mcp.${suite} is not true). Pull it in for this session with a skill's mcp: hint, an explicit mcp mount, or the session switch. Do not attempt to invoke it in this turn otherwise.`,
+          syntheticResult: `[CAPABILITY_DISABLED] MCP Tool suite '${suite}' is not mounted in this session (disabled by the operator, capabilities.mcp.${suite} is not true). Pull it in with a skill's mcp: hint, or mount it with: mcp mount ${suite}. Do not attempt to invoke its tools without mounting first.`,
         }
       }
     }

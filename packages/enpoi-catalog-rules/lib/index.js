@@ -34,16 +34,25 @@ function privacyPolicy(value) {
   return value === "trains" || value === "no-train" ? value : void 0;
 }
 function effectivePrivacy(overrides) {
-  const providers = { ...SEED_PRIVACY.providers };
-  const models = { ...SEED_PRIVACY.models };
+  const useSeed = overrides?.useSeed !== false;
+  const providers = useSeed ? { ...SEED_PRIVACY.providers } : {};
+  const models = useSeed ? { ...SEED_PRIVACY.models } : {};
   if (overrides?.providers !== void 0 && isRecord(overrides.providers)) {
     for (const [key, value] of Object.entries(overrides.providers)) {
+      if (value === null) {
+        delete providers[key];
+        continue;
+      }
       const policy = privacyPolicy(value);
       if (policy !== void 0) providers[key] = policy;
     }
   }
   if (overrides?.models !== void 0 && isRecord(overrides.models)) {
     for (const [key, value] of Object.entries(overrides.models)) {
+      if (value === null) {
+        delete models[key];
+        continue;
+      }
       const policy = privacyPolicy(value);
       if (policy !== void 0) models[key] = policy;
     }
@@ -78,7 +87,16 @@ function isKnownZeroPrice(entry) {
 function hasVision(entry) {
   return Array.isArray(entry.input) && (entry.input.includes("image") || entry.input.includes("vision"));
 }
-function evaluatePredicate(entry, predicate, privacy) {
+function hasAudio(entry) {
+  return Array.isArray(entry.input) && entry.input.includes("audio");
+}
+function hasVideo(entry) {
+  return Array.isArray(entry.input) && entry.input.includes("video");
+}
+function hasPdf(entry) {
+  return Array.isArray(entry.input) && entry.input.includes("pdf");
+}
+function evaluatePredicate(entry, predicate, privacy, visible) {
   let clauses = 0;
   const fail = (failed) => ({ matched: false, failed });
   if (predicate.zeroPrice !== void 0) {
@@ -98,6 +116,18 @@ function evaluatePredicate(entry, predicate, privacy) {
   if (predicate.vision !== void 0) {
     clauses += 1;
     if (predicate.vision !== hasVision(entry)) return fail(predicate.vision ? "vision" : "no vision");
+  }
+  if (predicate.audio !== void 0) {
+    clauses += 1;
+    if (predicate.audio !== hasAudio(entry)) return fail(predicate.audio ? "audio" : "no audio");
+  }
+  if (predicate.video !== void 0) {
+    clauses += 1;
+    if (predicate.video !== hasVideo(entry)) return fail(predicate.video ? "video" : "no video");
+  }
+  if (predicate.pdf !== void 0) {
+    clauses += 1;
+    if (predicate.pdf !== hasPdf(entry)) return fail(predicate.pdf ? "pdf" : "no pdf");
   }
   if (predicate.reasoning !== void 0) {
     clauses += 1;
@@ -133,6 +163,13 @@ function evaluatePredicate(entry, predicate, privacy) {
     clauses += 1;
     if (predicate.gated !== (entry.gated === true)) return fail(predicate.gated ? "gated" : "not gated");
   }
+  if (predicate.visible !== void 0) {
+    clauses += 1;
+    const decision = visible?.(entry);
+    if (decision === void 0 || predicate.visible !== decision) {
+      return fail(predicate.visible ? "visible" : "hidden");
+    }
+  }
   return clauses === 0 ? fail("empty predicate") : { matched: true };
 }
 function describePredicate(predicate) {
@@ -142,6 +179,9 @@ function describePredicate(predicate) {
   if (predicate.maxPrice !== void 0) parts.push(`price \u2264 ${String(predicate.maxPrice)}`);
   if (predicate.tools !== void 0) parts.push(predicate.tools ? "tool-calling" : "no tool-calling");
   if (predicate.vision !== void 0) parts.push(predicate.vision ? "vision" : "no vision");
+  if (predicate.audio !== void 0) parts.push(predicate.audio ? "audio" : "no audio");
+  if (predicate.video !== void 0) parts.push(predicate.video ? "video" : "no video");
+  if (predicate.pdf !== void 0) parts.push(predicate.pdf ? "pdf" : "no pdf");
   if (predicate.reasoning !== void 0) parts.push(predicate.reasoning ? "reasoning" : "no reasoning");
   if (predicate.minContextWindow !== void 0) parts.push(`context \u2265 ${String(predicate.minContextWindow)}`);
   if (predicate.provider !== void 0) parts.push(`provider ${predicate.provider}`);
@@ -152,6 +192,8 @@ function describePredicate(predicate) {
   else if (predicate.noTraining === false) parts.push("trains-on-content");
   if (predicate.gated === true) parts.push("gated");
   else if (predicate.gated === false) parts.push("not gated");
+  if (predicate.visible === true) parts.push("visible");
+  else if (predicate.visible === false) parts.push("hidden");
   return parts.length > 0 ? parts.join(" + ") : "empty predicate";
 }
 function parseCatalogPredicate(raw, context, warnings) {
@@ -160,7 +202,7 @@ function parseCatalogPredicate(raw, context, warnings) {
     return {};
   }
   const predicate = {};
-  const booleanKeys = ["zeroPrice", "tools", "vision", "reasoning", "noTraining", "gated"];
+  const booleanKeys = ["zeroPrice", "tools", "vision", "audio", "video", "pdf", "reasoning", "noTraining", "gated", "visible"];
   for (const key of booleanKeys) {
     const value = raw[key];
     if (value === void 0) continue;
@@ -267,11 +309,11 @@ function isGated(entry, rules) {
   if (rules.overrides.gatedProviders.has(entry.provider)) return true;
   return rules.overrides.gatedModels.has(`${entry.provider}/${entry.id}`) || rules.overrides.gatedModels.has(entry.id);
 }
-function withHiddenPins(rules, hiddenModels) {
-  if (!isRecord(hiddenModels)) return rules;
-  const merged = { ...rules.overrides.hidden };
+function mergePins(pins, raw) {
+  if (!isRecord(raw)) return void 0;
+  const merged = { ...pins };
   let changed = false;
-  for (const [provider, models] of Object.entries(hiddenModels)) {
+  for (const [provider, models] of Object.entries(raw)) {
     if (!Array.isArray(models)) continue;
     const current = new Set(merged[provider] ?? []);
     for (const model of models) {
@@ -283,10 +325,22 @@ function withHiddenPins(rules, hiddenModels) {
       changed = true;
     }
   }
-  if (!changed) return rules;
+  return { pins: merged, changed };
+}
+function withHiddenPins(rules, hiddenModels) {
+  const merged = mergePins(rules.overrides.hidden, hiddenModels);
+  if (merged === void 0 || !merged.changed) return rules;
   return Object.freeze({
     ...rules,
-    overrides: Object.freeze({ ...rules.overrides, hidden: Object.freeze(merged) })
+    overrides: Object.freeze({ ...rules.overrides, hidden: Object.freeze(merged.pins) })
+  });
+}
+function withShownPins(rules, shownModels) {
+  const merged = mergePins(rules.overrides.shown, shownModels);
+  if (merged === void 0 || !merged.changed) return rules;
+  return Object.freeze({
+    ...rules,
+    overrides: Object.freeze({ ...rules.overrides, shown: Object.freeze(merged.pins) })
   });
 }
 function ruleText(rule) {
@@ -456,11 +510,11 @@ function compareMatches(left, right) {
   if (left.entry.provider !== right.entry.provider) return left.entry.provider.localeCompare(right.entry.provider);
   return left.entry.id.localeCompare(right.entry.id);
 }
-function expandSelector(selector, entries, privacy) {
+function expandSelector(selector, entries, privacy, visible) {
   const matched = [];
   for (const entry of entries) {
     const verdict = resolvePrivacy(entry.provider, entry.id, privacy);
-    if (evaluatePredicate(entry, selector.when, verdict).matched) matched.push(entry);
+    if (evaluatePredicate(entry, selector.when, verdict, visible).matched) matched.push(entry);
   }
   const unique = /* @__PURE__ */ new Map();
   for (const entry of matched) {
@@ -514,7 +568,11 @@ function parseModel(provider, raw) {
     ...tools !== void 0 ? { tools } : {},
     ...cost !== void 0 && Object.keys(cost).length > 0 ? { cost } : {},
     ...raw.gated === true ? { gated: true } : {},
-    ...gateReason === void 0 ? {} : { gateReason }
+    ...gateReason === void 0 ? {} : { gateReason },
+    // The provider sync keeps an endpoint-dropped model only while a route
+    // reference still names it and stamps `deprecated: true`; the marker is
+    // read through this same projection so a consumer can refuse it.
+    ...raw.deprecated === true ? { deprecated: true } : {}
   };
 }
 function readCatalogue(settings) {
@@ -547,12 +605,14 @@ var CatalogRulesEngine = class {
   /**
    * @param readRules - reads the raw `catalogRules` value (ctx-bound in production).
    * @param readCatalogue - reads the live catalogue snapshot (ctx-bound in production).
-   * @param readHiddenPins - reads `uiPreferences.hiddenModels`, the picker's manual pins.
+   * @param readHiddenPins - reads `uiPreferences.hiddenModels`, the picker's manual hidden pins.
+   * @param readShownPins - reads `uiPreferences.shownModels`, the picker's manual shown pins.
    */
-  constructor(readRules, readCatalogue2, readHiddenPins = () => void 0) {
+  constructor(readRules, readCatalogue2, readHiddenPins = () => void 0, readShownPins = () => void 0) {
     this.readRules = readRules;
     this.readCatalogue = readCatalogue2;
     this.readHiddenPins = readHiddenPins;
+    this.readShownPins = readShownPins;
     this.rules = parseRulesDocument(void 0);
     this.entries = [];
     this.report = { decisions: [], warnings: [] };
@@ -564,7 +624,7 @@ var CatalogRulesEngine = class {
   decisions = /* @__PURE__ */ new Map();
   /** Re-read the rules document and catalogue; rebuilding every derived view. */
   refresh() {
-    this.rules = withHiddenPins(parseRulesDocument(this.readRules()), this.readHiddenPins());
+    this.rules = withShownPins(withHiddenPins(parseRulesDocument(this.readRules()), this.readHiddenPins()), this.readShownPins());
     const entries = this.readCatalogue().map((entry) => ({
       ...entry,
       ...isGated(entry, this.rules) ? { gated: true } : {}
@@ -587,8 +647,17 @@ var CatalogRulesEngine = class {
   decide(provider, modelId) {
     return this.decisions.get(`${provider}/${modelId}`);
   }
+  /**
+   * The picker's visibility decision for one entry, as a selector sees it.
+   * An entry the current decision map does not carry answers `undefined`, so a
+   * `visible` clause fails instead of guessing.
+   */
+  isVisible = (entry) => {
+    const decision = this.decisions.get(`${entry.provider}/${entry.id}`);
+    return decision === void 0 ? void 0 : decision.state === "visible";
+  };
   expandSelector(selector) {
-    return expandSelector(selector, this.entries, this.rules.privacy);
+    return expandSelector(selector, this.entries, this.rules.privacy, this.isVisible);
   }
   expandRawSelector(raw) {
     const warnings = [];
@@ -596,11 +665,11 @@ var CatalogRulesEngine = class {
     if (selector === void 0) {
       return { links: [], matched: 0, warnings: Object.freeze(warnings.length > 0 ? warnings : ["selector ignored"]) };
     }
-    const expansion = expandSelector(selector, this.entries, this.rules.privacy);
+    const expansion = expandSelector(selector, this.entries, this.rules.privacy, this.isVisible);
     return { ...expansion, warnings: Object.freeze([...warnings, ...expansion.warnings]) };
   }
   previewRulesChange(nextRaw) {
-    const next = withHiddenPins(parseRulesDocument(nextRaw), this.readHiddenPins());
+    const next = withShownPins(withHiddenPins(parseRulesDocument(nextRaw), this.readHiddenPins()), this.readShownPins());
     return diffRules(this.rules, next, this.entries);
   }
   warnings() {
@@ -619,6 +688,11 @@ function apply(ctx) {
       const document = readOrchestrationDocument(settings());
       const preferences = document?.uiPreferences;
       return isRecord(preferences) ? preferences.hiddenModels : void 0;
+    },
+    () => {
+      const document = readOrchestrationDocument(settings());
+      const preferences = document?.uiPreferences;
+      return isRecord(preferences) ? preferences.shownModels : void 0;
     }
   );
   const emitted = /* @__PURE__ */ new Set();
@@ -712,5 +786,6 @@ export {
   parseRulesDocument,
   readCatalogue,
   resolvePrivacy,
-  withHiddenPins
+  withHiddenPins,
+  withShownPins
 };

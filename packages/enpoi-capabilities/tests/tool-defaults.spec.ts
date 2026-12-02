@@ -6,7 +6,7 @@
  * session (approval 'ask', workspace-write sandbox). The proof the operator
  * asked for: the integrated tools resolve ALLOW and reach `next()` with NO
  * approval card, while the sensitive set still asks, and the seat table still
- * denies plugin_manager / cordis_inspect_* on orchestrator and sysadmin.
+ * denies plugin_manager / cordis_inspect on orchestrator and sysadmin.
  */
 
 import { describe, expect, it, vi } from 'vitest'
@@ -67,10 +67,11 @@ const MAIN_SEATS = ['orchestrator', 'sysadmin', 'creator'] as const
 /** Tools whose shipped row is allow and that no seat table restricts. */
 const INTEGRATED_ALLOW = [
   'create_goal', 'get_goal', 'update_goal', 'exit_plan_mode', 'ralph', 'workflow', 'tool_groups',
+  'wait_agent',
 ] as const
 
 /** Tools the seat table restricts to the creator seat. */
-const CREATOR_ONLY = ['plugin_manager', 'cordis_inspect_list', 'cordis_inspect_query'] as const
+const CREATOR_ONLY = ['plugin_manager', 'cordis_inspect'] as const
 
 describe('newly allowed integrated tools reach next() with no approval card', () => {
   for (const seat of MAIN_SEATS) {
@@ -85,7 +86,7 @@ describe('newly allowed integrated tools reach next() with no approval card', ()
     })
   }
 
-  it('allows plugin_manager and cordis_inspect_* on the creator seat without a card', async () => {
+  it('allows plugin_manager and cordis_inspect on the creator seat without a card', async () => {
     const { call } = harness()
     for (const tool of CREATOR_ONLY) {
       const next = vi.fn(async () => ({ kind: 'allow' }))
@@ -127,9 +128,17 @@ describe('the sensitive set still asks or denies as decided', () => {
     expect(benign.kind).toBe('allow')
   })
 
+  it('allows interrupt_agent on operator seats so an unattended root can stop a child', async () => {
+    const { call } = harness()
+    const next = vi.fn(async () => ({ kind: 'allow' }))
+    const decision = await call({ name: 'interrupt_agent', arguments: {}, agent: agentFor('orchestrator'), callId: 'interrupt' }, next)
+    expect(decision.kind).toBe('allow')
+    expect(next).toHaveBeenCalledTimes(1)
+  })
+
   it('ships explicit ask rows for the remaining sensitive tools', async () => {
     const { call } = harness()
-    for (const tool of ['str_replace_editor', 'interrupt_agent', 'job_kill', 'council_register']) {
+    for (const tool of ['str_replace_editor', 'job_kill', 'council_register']) {
       const next = vi.fn(async () => ({ kind: 'allow' }))
       const decision = await call({ name: tool, arguments: {}, agent: agentFor('orchestrator'), callId: `call-${tool}` }, next)
       expect(decision.kind, tool).toBe('ask')

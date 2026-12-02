@@ -62,22 +62,28 @@ describe('recommendation prompt', () => {
     expect(prompt.system).toContain('advisory')
   })
 
-  it('names a matched rail and bounds a huge argument payload', () => {
+  it('names a matched rail and keeps a huge argument payload valid JSON', () => {
     const prompt = buildRecommendationPrompt(ask({
       rail: { rail: 'credentials', evidence: '.env' },
-      args: { command: 'x'.repeat(2000) },
+      args: { command: 'x'.repeat(20_000) },
     }))
     expect(prompt.user).toContain('rails verdict: matched credentials (.env)')
-    expect(prompt.user.length).toBeLessThan(1200)
-    expect(prompt.user).toContain('…')
+    const line = prompt.user.split('\n').find(entry => entry.startsWith('arguments: '))
+    expect(line).toBeDefined()
+    const parsed = JSON.parse(line!.slice('arguments: '.length)) as Record<string, unknown>
+    expect(parsed._truncated).toBe(true)
+    expect(typeof parsed.preview).toBe('string')
+    expect(prompt.user).toContain('arguments display truncated outside the JSON body')
   })
 
-  it('marks an APPLIED judgement (Full access) as the decision, not card advice', () => {
-    const applied = buildRecommendationPrompt(ask({ applied: true }))
-    expect(applied.system).toContain('Full access')
-    expect(applied.system).toContain('APPLIED')
-    expect(buildRecommendationPrompt(ask()).system).not.toContain('APPLIED')
+  it('carries the captured command separately and marks a clipped display', () => {
+    const short = buildRecommendationPrompt(ask({ command: 'cat .env' }))
+    expect(short.user).toContain('command: cat .env')
+    const long = buildRecommendationPrompt(ask({ command: 'x'.repeat(20_000) }))
+    expect(long.user).toContain('command display clipped for length')
+    expect(long.user).toContain('complete command was evaluated by policy and rails')
   })
+
 })
 
 describe('recommendation parsing (untrusted model output)', () => {
@@ -123,13 +129,27 @@ describe('requestRecommendation (bounded one-shot)', () => {
       yield { type: 'text-delta', index: 0, text: '{"text":"Safe once.","suggestion":"allow-once"}' }
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
-    const answer = await requestRecommendation(ask(), { stream, ...model })
+    const answer = await requestRecommendation(ask(), { stream, ...model, sessionId: 'child-42' })
     expect(answer).toEqual({ text: 'Safe once.', suggestion: 'allow-once' })
     expect(seen[0].provider).toBe('freellmapi')
     expect(seen[0].model).toBe('auto')
     expect(seen[0].maxTokens).toBe(RECOMMENDATION_MAX_TOKENS)
+    // Routing-affinity: the conversation's session id travels into the call
+    // so the adapter can stamp the provider's session header.
+    expect(seen[0].sessionId).toBe('child-42')
     expect(seen[0].temperature).toBe(0)
     expect(seen[0].signal).toBeInstanceOf(AbortSignal)
+  })
+
+  it('omits the session id when the caller has none', async () => {
+    const seen: GenerateOptions[] = []
+    const stream = async function* (options: GenerateOptions): AsyncIterable<StreamChunk> {
+      seen.push(options)
+      yield { type: 'text-delta', index: 0, text: '{"text":"Safe once."}' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+    await requestRecommendation(ask(), { stream, ...model })
+    expect(seen[0].sessionId).toBeUndefined()
   })
 
   it('times out tightly and returns undefined (caller keeps the derived line)', async () => {
