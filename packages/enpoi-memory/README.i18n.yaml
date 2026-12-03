@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write profile/web/packages/enpoi-memory/README.md
+/dsh-enpoi-memory:
+  en: d7c7432d98b7758e
+  zh: a516fa9c5445f488
+/dsh-enpoi-memory/tools:
+  en: 7887c3264f8f6445
+  zh: 6e920b8532bb6b16
+/dsh-enpoi-memory/claims-and-trust:
+  en: a6bde14b0e39930f
+  zh: ca74060aed85d1e7
+/dsh-enpoi-memory/configuration:
+  en: 3142b0e55b69e765
+  zh: aa6074013b046259
+/dsh-enpoi-memory/known-limitations:
+  en: f649467aee2654de
+  zh: fa456861503fb8da
+/dsh-enpoi-memory/tests:
+  en: 8b1a2bca483ccee0
+  zh: 8b1a2bca483ccee0

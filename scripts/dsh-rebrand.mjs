@@ -33,9 +33,21 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync, existsSync, copyFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { homedir } from 'node:os'
 import { contrastDrift } from './dsh-token-contrast.mjs'
 
-const HARNESS = process.env.HARNESS_ROOT ?? '/home/adam/deepseek-harness'
+/** Harness checkout: explicit override, the documented clone, or the installer layout. */
+function resolveHarness() {
+  const candidates = [
+    process.env.HARNESS_ROOT,
+    process.env.DSH_REPO,
+    join(homedir(), 'deepseek-harness'),
+    join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'harness', 'current'),
+  ]
+  return candidates.filter(Boolean).find(candidate => existsSync(candidate)) ?? join(homedir(), 'deepseek-harness')
+}
+
+const HARNESS = resolveHarness()
 const DIST = join(HARNESS, 'apps/web/dist')
 const PUBLIC = join(HARNESS, 'apps/web/public')
 const UI_LAYOUT = join(HARNESS, 'packages/client/ui-layout/lib/client.js')
@@ -117,6 +129,66 @@ function checkRuntimeTitle() {
   else if (!js.includes('const productTitle = "Enpoi Harness";')) skips.push('ui-layout productTitle literal not found (rebuilt shape changed; verify manually)')
 }
 
+/**
+ * The web bundle must ship exactly one occupant per brand slot: two same-priority
+ * registrations make the single-slot collision retire the Enpoi chain, so the
+ * sidebar/hero silently fall back to the upstream fish.
+ */
+function checkBrandRoster() {
+  const roster = join(HARNESS, 'packages/bundle/web-app/cordis.patch.yml')
+  if (!existsSync(roster)) { skips.push('bundle roster not found; brand roster check skipped'); return }
+  const rows = []
+  let block
+  for (const line of readFileSync(roster, 'utf8').split('\n')) {
+    if (/^\s*- id:/u.test(line)) {
+      if (block !== undefined) rows.push(block)
+      block = [line]
+      continue
+    }
+    if (block !== undefined) block.push(line)
+  }
+  if (block !== undefined) rows.push(block)
+  const enabled = new Set(rows
+    .filter(lines => lines.some(line => /^\s*name:/u.test(line)) && !lines.some(line => /^\s*disabled:\s*true\b/u.test(line)))
+    .map(lines => /- id:\s*(\S+)/u.exec(lines[0])?.[1])
+    .filter(id => id !== undefined))
+  if (enabled.has('ui-brand-enpoi') && enabled.has('ui-brand-official')) {
+    drift.push('bundle roster enables BOTH ui-brand-enpoi and ui-brand-official; the single-slot collision retires the Enpoi brand — remove the official row')
+  }
+}
+
+/**
+ * The shells' no-occupant brand fallbacks must be Enpoi art. A stale module
+ * graph, a cold-load race, or a collision-retire can paint a fallback even
+ * while ui-brand-enpoi is enabled, so a fallback that still references the
+ * upstream whale repaints upstream branding on an Enpoi tab.
+ */
+function checkShellFallbackBrand() {
+  const checks = [
+    {
+      relative: 'packages/client/ui-sidebar/src/client/SidebarRoot.tsx',
+      forbidden: ['FishLogo', 'brand.localBuild'],
+      required: ['EnpoiMark', 'EnpoiWordmark'],
+    },
+    {
+      relative: 'packages/client/ui-conversation/src/client/skeleton/EmptyHero.tsx',
+      forbidden: ['HeroFish', 'FISH_LOGO_PATH'],
+      required: ['EnpoiMark'],
+    },
+  ]
+  for (const { relative, forbidden, required } of checks) {
+    const file = join(HARNESS, relative)
+    if (!existsSync(file)) { drift.push(`shell fallback source missing: ${file}`); continue }
+    const source = readFileSync(file, 'utf8')
+    for (const needle of forbidden) {
+      if (source.includes(needle)) drift.push(`shell fallback still references ${needle}: ${file}`)
+    }
+    for (const needle of required) {
+      if (!source.includes(needle)) drift.push(`shell fallback lost its Enpoi art (${needle}): ${file}`)
+    }
+  }
+}
+
 /** Mint the auth cookie from the running service journal, like preset-tool-inventory.mjs. */
 function liveCookie() {
   try {
@@ -178,6 +250,8 @@ if (CHECK) {
   checkPages()
   checkAssets()
   checkRuntimeTitle()
+  checkBrandRoster()
+  checkShellFallbackBrand()
   for (const item of contrastDrift()) drift.push(item)
   if (LIVE) await checkLive()
   for (const note of skips) console.warn(`[rebrand] warn ${note}`)
@@ -186,7 +260,7 @@ if (CHECK) {
     for (const item of drift) console.error(`  - ${item}`)
     process.exit(1)
   }
-  console.log(`[rebrand] PASS${LIVE ? ' (live)' : ''}: Enpoi title, dark preview boot, brand assets, runtime title, overlay contrast`)
+  console.log(`[rebrand] PASS${LIVE ? ' (live)' : ''}: Enpoi title, dark preview boot, brand assets, runtime title, brand roster, shell fallbacks, overlay contrast`)
 } else {
   apply()
   console.log('[rebrand] applied; run with --check to verify')

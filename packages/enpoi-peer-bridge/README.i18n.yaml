@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write profile/web/packages/enpoi-peer-bridge/README.md
+/dsh-enpoi-peer-bridge:
+  en: fdc5f2d2056c0c2d
+  zh: 68a315c81cc6d88a
+/dsh-enpoi-peer-bridge/tools:
+  en: f6dbcc683599efe6
+  zh: d45c1156acd1ae2f
+/dsh-enpoi-peer-bridge/pairing-document:
+  en: 057a6aa47f2d5c78
+  zh: e9867647d533c32a
+/dsh-enpoi-peer-bridge/remote-asks:
+  en: 439c38e15f0c1f84
+  zh: 61e59cf6b3a0a9bd
+/dsh-enpoi-peer-bridge/follow-reliability:
+  en: 0cb903b926f15714
+  zh: 7fd3668c4054d784
+/dsh-enpoi-peer-bridge/known-limitations-and-deferred-work:
+  en: 5fa5f6c120365c56
+  zh: dae1df22a9924d52

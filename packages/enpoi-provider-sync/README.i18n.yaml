@@ -1,0 +1,34 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write profile/web/packages/enpoi-provider-sync/README.md
+/dsh-enpoi-provider-sync:
+  en: 1f016e9d18c4bb9a
+  zh: 17313af9d67e87f4
+/dsh-enpoi-provider-sync/refresh-and-membership:
+  en: e13bcdd7e59ddf36
+  zh: 9006168711b162ef
+/dsh-enpoi-provider-sync/precedence:
+  en: e34dbaf9630b6278
+  zh: d868efa54ad9bd35
+/dsh-enpoi-provider-sync/model-metadata-and-prices:
+  en: 9386acca74c62a84
+  zh: a587ef97bddde92b
+/dsh-enpoi-provider-sync/registry-metadata:
+  en: 60f4ace09e607b03
+  zh: 2048ecdbc1d65a24
+/dsh-enpoi-provider-sync/references:
+  en: 3857c5add048da1e
+  zh: efcd91d4a391c294
+/dsh-enpoi-provider-sync/capability-honesty:
+  en: d237df9c98102383
+  zh: a468ea66c8813a2d
+/dsh-enpoi-provider-sync/capacity-and-enrichment-sources:
+  en: 97cfceda564bde34
+  zh: 93e7e741e7c2e7f3
+/dsh-enpoi-provider-sync/tests:
+  en: 8b1a2bca483ccee0
+  zh: 7b9fc215b23c8d37
+/dsh-enpoi-provider-sync/known-gaps:
+  en: bfc0d1fea05a08c4
+  zh: 7b86fb898dd1026e

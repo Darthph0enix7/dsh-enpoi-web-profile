@@ -305,4 +305,3 @@ a {
    the skin's 30px/145% glass on top. dsh-token-contrast.mjs asserts the
    upstream definition stays present, because MenuSurface.module.css consumes
    it and menus lose their blur if it ever vanishes. */
-

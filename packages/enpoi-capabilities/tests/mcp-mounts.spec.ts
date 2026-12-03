@@ -82,16 +82,13 @@ describe('mcpWorldOf — the default world and explicit pulls', () => {
     expect(mcpWorldOf(catalog, master, new Set(), { 'ondemand-mcp': false }).has('ondemand-mcp')).toBe(false)
   })
 
-  it('agent visibility = the world plus switched-on pullable servers', () => {
+  it('agent visibility = all configured catalog servers visible in mcp list with truthful states', () => {
     const master = new Set(['ondemand-mcp'])
     const world = mcpWorldOf(catalog, master, new Set(), {})
     const visible = mcpVisibleIds(catalog, master, world, {})
-    expect(visible.has('ondemand-mcp')).toBe(true) // switched on, pullable
-    expect(visible.has('off-mcp')).toBe(false) // switched off: the agent does not see it
-    const pulled = mcpWorldOf(catalog, master, new Set(['off-mcp']), {})
-    expect(mcpVisibleIds(catalog, master, pulled, {}).has('off-mcp')).toBe(true)
-    const off = mcpWorldOf(catalog, master, new Set(), { 'ondemand-mcp': false })
-    expect(mcpVisibleIds(catalog, master, off, { 'ondemand-mcp': false }).has('ondemand-mcp')).toBe(false)
+    expect(visible.has('ondemand-mcp')).toBe(true) // on-demand, pullable
+    expect(visible.has('off-mcp')).toBe(true) // default-off, visible with pullable reason
+    expect(visible.has('always-mcp')).toBe(true) // always-on
   })
 })
 
@@ -120,6 +117,11 @@ describe('the disabled/pull refusal text', () => {
     expect(mcpToolDenyReason(catalog, master, pulled, 'mcp__off__echo')).toBe('')
     // Unknown servers stay with the policy ladder.
     expect(mcpToolDenyReason(catalog, master, world, 'mcp__ghost__echo')).toBe('')
+  })
+
+  it('allows a server owned by the upstream mcp-manager regardless of the fork world', () => {
+    const managed = { test: { serverName: 'test', managed: true } }
+    expect(mcpToolDenyReason(managed, new Set(), new Set(), 'mcp__test__echo')).toBe('')
   })
 
   it('names the session scope when a default-world server is switched off for one session', () => {
@@ -163,8 +165,22 @@ describe('buildMountRows', () => {
     expect(rows.find(row => row.id === 'off-mcp')?.reason).toContain('disabled by the operator')
   })
 
-  it('agent view omits a switched-off server until the session pulls it in', () => {
-    const include = new Set(['unreal-mcp', 'github', 'broken', 'no-url'])
+  it('renders an upstream mcp-manager server as mounted without a fork url or world entry', () => {
+    const rows = buildMountRows(
+      { test: { serverName: 'test', managed: true } },
+      new Set(),
+      new Set(),
+      new Set(),
+      new Map(),
+      ['mcp__test__echo'],
+    )
+    expect(rows).toEqual([
+      { id: 'test', serverName: 'test', mode: 'always-on', enabled: true, state: 'mounted', reason: '', toolCount: 1 },
+    ])
+  })
+
+  it('agent view includes all catalog servers with their truthful states', () => {
+    const include = mcpVisibleIds(catalog, master, new Set(['unreal-mcp', 'github', 'broken']), {})
     const agentRows = buildMountRows(
       catalog,
       master,
@@ -174,7 +190,8 @@ describe('buildMountRows', () => {
       tools,
       { include },
     )
-    expect(agentRows.some(row => row.id === 'off-mcp')).toBe(false)
+    expect(agentRows.some(row => row.id === 'off-mcp')).toBe(true)
+    expect(agentRows.find(row => row.id === 'off-mcp')?.state).toBe('disabled')
     // After the pull it appears as mounted, still marked off-by-default.
     const pulled = new Set(['unreal-mcp', 'github', 'broken', 'off-mcp'])
     const pulledRows = buildMountRows(
@@ -184,9 +201,9 @@ describe('buildMountRows', () => {
       new Set(['unreal-mcp', 'github', 'off-mcp']),
       new Map(),
       tools,
-      { include: new Set([...include, 'off-mcp']) },
+      { include: mcpVisibleIds(catalog, master, pulled, {}) },
     )
-    expect(pulledRows.find(row => row.id === 'off-mcp')).toMatchObject({ state: 'mounted', enabled: false })
+    expect(pulledRows.find(row => row.id === 'off-mcp')?.state).toBe('mounted')
   })
 
   it('an explicitly pulled switched-off server is mounted, not disabled', () => {

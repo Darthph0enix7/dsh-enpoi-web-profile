@@ -23,10 +23,13 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { readOrchestrationDocument, type SettingsDocumentReader } from 'dsh-enpoi-contracts'
 import {
-  buildResolvedVisibility, diffRules, evaluateVisibility, isGated, isRecord, parseRulesDocument, resolvePrivacy, withHiddenPins,
+  buildResolvedVisibility, diffRules, evaluateVisibility, isGated, isRecord, parseRulesDocument, resolvePrivacy, withHiddenPins, withShownPins,
   type CatalogEntry, type ParsedRules, type RulesDiff, type VisibilityDecision, type VisibilityReport,
 } from './rules.ts'
-import { expandSelector, parseGroupSelector, type GroupSelector, type SelectorExpansion } from './selectors.ts'
+import {
+  expandSelector, parseGroupSelector,
+  type GroupSelector, type SelectorExpansion, type VisibilityLookup,
+} from './selectors.ts'
 import { readCatalogue } from './catalogue.ts'
 
 export const name = 'enpoi-catalog-rules'
@@ -92,12 +95,14 @@ export class CatalogRulesEngine implements CatalogRulesService {
   /**
    * @param readRules - reads the raw `catalogRules` value (ctx-bound in production).
    * @param readCatalogue - reads the live catalogue snapshot (ctx-bound in production).
-   * @param readHiddenPins - reads `uiPreferences.hiddenModels`, the picker's manual pins.
+   * @param readHiddenPins - reads `uiPreferences.hiddenModels`, the picker's manual hidden pins.
+   * @param readShownPins - reads `uiPreferences.shownModels`, the picker's manual shown pins.
    */
   constructor(
     private readonly readRules: () => unknown,
     private readonly readCatalogue: () => CatalogEntry[],
     private readonly readHiddenPins: () => unknown = () => undefined,
+    private readonly readShownPins: () => unknown = () => undefined,
   ) {
     this.rules = parseRulesDocument(undefined)
     this.entries = []
@@ -107,7 +112,7 @@ export class CatalogRulesEngine implements CatalogRulesService {
 
   /** Re-read the rules document and catalogue; rebuilding every derived view. */
   refresh(): void {
-    this.rules = withHiddenPins(parseRulesDocument(this.readRules()), this.readHiddenPins())
+    this.rules = withShownPins(withHiddenPins(parseRulesDocument(this.readRules()), this.readHiddenPins()), this.readShownPins())
     const entries = this.readCatalogue().map(entry => ({
       ...entry,
       ...(isGated(entry, this.rules) ? { gated: true } : {}),
@@ -135,8 +140,18 @@ export class CatalogRulesEngine implements CatalogRulesService {
     return this.decisions.get(`${provider}/${modelId}`)
   }
 
+  /**
+   * The picker's visibility decision for one entry, as a selector sees it.
+   * An entry the current decision map does not carry answers `undefined`, so a
+   * `visible` clause fails instead of guessing.
+   */
+  private readonly isVisible: VisibilityLookup = (entry) => {
+    const decision = this.decisions.get(`${entry.provider}/${entry.id}`)
+    return decision === undefined ? undefined : decision.state === 'visible'
+  }
+
   expandSelector(selector: GroupSelector): SelectorExpansion {
-    return expandSelector(selector, this.entries, this.rules.privacy)
+    return expandSelector(selector, this.entries, this.rules.privacy, this.isVisible)
   }
 
   expandRawSelector(raw: unknown): SelectorExpansion {
@@ -145,14 +160,14 @@ export class CatalogRulesEngine implements CatalogRulesService {
     if (selector === undefined) {
       return { links: [], matched: 0, warnings: Object.freeze(warnings.length > 0 ? warnings : ['selector ignored']) }
     }
-    const expansion = expandSelector(selector, this.entries, this.rules.privacy)
+    const expansion = expandSelector(selector, this.entries, this.rules.privacy, this.isVisible)
     return { ...expansion, warnings: Object.freeze([...warnings, ...expansion.warnings]) }
   }
 
   previewRulesChange(nextRaw: unknown): RulesDiff {
     // The proposed document inherits the picker's manual pins, exactly as the
     // live document does — otherwise the diff would misreport them as removed.
-    const next = withHiddenPins(parseRulesDocument(nextRaw), this.readHiddenPins())
+    const next = withShownPins(withHiddenPins(parseRulesDocument(nextRaw), this.readHiddenPins()), this.readShownPins())
     return diffRules(this.rules, next, this.entries)
   }
 
@@ -177,6 +192,11 @@ export function apply(ctx: Context): void {
       const document = readOrchestrationDocument(settings())
       const preferences = document?.uiPreferences
       return isRecord(preferences) ? preferences.hiddenModels : undefined
+    },
+    () => {
+      const document = readOrchestrationDocument(settings())
+      const preferences = document?.uiPreferences
+      return isRecord(preferences) ? preferences.shownModels : undefined
     },
   )
   const emitted = new Set<string>()
@@ -276,7 +296,7 @@ export function apply(ctx: Context): void {
 }
 
 export {
-  buildResolvedVisibility, diffRules, evaluateVisibility, formatHiddenReason, parseRulesDocument, resolvePrivacy, withHiddenPins,
+  buildResolvedVisibility, diffRules, evaluateVisibility, formatHiddenReason, parseRulesDocument, resolvePrivacy, withHiddenPins, withShownPins,
   type CatalogEntry, type CatalogPredicate, type HideRule, type ModelOverrides, type ParsedRules,
   type PrivacyOverrides, type PrivacyVerdict, type ResolvedVisibilityEntry, type RulesDiff,
   type VisibilityDecision, type VisibilityReport,

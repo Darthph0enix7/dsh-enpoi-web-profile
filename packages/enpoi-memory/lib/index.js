@@ -1,11 +1,558 @@
+// src/index.ts
+import Schema from "@deepseek-ai/schemastery";
+
+// src/config.ts
+var MEMORY_CONFIG_DEFAULTS = {
+  compactionFacts: true,
+  compactionFactsIncludeChildSessions: false,
+  compactionFactsMax: 12,
+  compactionFactsNearDuplicate: 0.8,
+  scopeCompactionFactsToWorkspace: true
+};
+function clamp(value, fallback, min, max) {
+  return typeof value === "number" && !Number.isNaN(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
+function resolveMemoryConfig(config) {
+  const d = MEMORY_CONFIG_DEFAULTS;
+  return {
+    compactionFacts: typeof config?.compactionFacts === "boolean" ? config.compactionFacts : d.compactionFacts,
+    compactionFactsIncludeChildSessions: typeof config?.compactionFactsIncludeChildSessions === "boolean" ? config.compactionFactsIncludeChildSessions : d.compactionFactsIncludeChildSessions,
+    compactionFactsMax: Math.trunc(clamp(config?.compactionFactsMax, d.compactionFactsMax, 1, 40)),
+    compactionFactsNearDuplicate: clamp(config?.compactionFactsNearDuplicate, d.compactionFactsNearDuplicate, 0.5, 1),
+    scopeCompactionFactsToWorkspace: typeof config?.scopeCompactionFactsToWorkspace === "boolean" ? config.scopeCompactionFactsToWorkspace : d.scopeCompactionFactsToWorkspace
+  };
+}
+
+// src/compaction-facts.ts
+import {
+  parseDurableFacts
+} from "@deepseek-ai/dsh-compaction-basic/durable-facts";
+
+// src/retriever.ts
+import { readOrchestrationDocument } from "dsh-enpoi-contracts";
+var MEMORY_PARAM_DEFAULTS = {
+  retrieverTopK: 10,
+  retrieverCharBudget: 1200
+};
+function getMemoryParams(ctx) {
+  const d = MEMORY_PARAM_DEFAULTS;
+  try {
+    const settings = ctx?.get?.("settings");
+    const doc = readOrchestrationDocument(settings);
+    const p = doc?.parameters?.memory;
+    if (p === void 0 || typeof p !== "object") return d;
+    const clamp2 = (v, fallback, min, max) => typeof v === "number" && !Number.isNaN(v) ? Math.min(max, Math.max(min, v)) : fallback;
+    return {
+      retrieverTopK: clamp2(p.retrieverTopK, d.retrieverTopK, 1, 20),
+      retrieverCharBudget: clamp2(p.retrieverCharBudget, d.retrieverCharBudget, 200, 4e3)
+    };
+  } catch {
+    return d;
+  }
+}
+function getOriginWeight(origin, trust) {
+  if (trust === "operator" || origin === "orchestrator") return 1.5;
+  if (origin.startsWith("worker")) return 1.2;
+  if (origin === "keeper") return 1;
+  if (origin === "legacy") return 1;
+  return 1;
+}
+var CATEGORY_BOOST = {
+  RULES: 1.4,
+  CONSTRAINTS: 1.3,
+  ARCHITECTURE: 1.2,
+  NAMING: 1.1,
+  CONFIG_VALUES: 1,
+  PROJECT: 0.9
+};
+function compactionScopeClause(scope) {
+  if (scope === void 0 || !scope.scopeCompaction) return { sql: "", params: [] };
+  return {
+    sql: `(c.origin != 'compaction' OR (json_valid(c.provenance) AND json_extract(c.provenance, '$.cwd') = ?))`,
+    params: [scope.cwd ?? ""]
+  };
+}
+function sanitizeFtsQuery(query) {
+  const terms = queryTerms(query);
+  if (terms.length === 0) return "";
+  return terms.map((t) => `"${t.replace(/"/g, "")}"`).join(" AND ");
+}
+function rawTokens(text) {
+  return text.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).map((t) => t.trim()).filter((t) => t.length >= 2);
+}
+var QUERY_STOPWORDS = /* @__PURE__ */ new Set([
+  "a",
+  "about",
+  "after",
+  "again",
+  "all",
+  "also",
+  "an",
+  "and",
+  "any",
+  "are",
+  "as",
+  "at",
+  "be",
+  "been",
+  "being",
+  "both",
+  "but",
+  "by",
+  "can",
+  "could",
+  "did",
+  "do",
+  "does",
+  "each",
+  "few",
+  "for",
+  "from",
+  "further",
+  "had",
+  "has",
+  "have",
+  "having",
+  "he",
+  "her",
+  "here",
+  "hers",
+  "him",
+  "his",
+  "how",
+  "i",
+  "if",
+  "in",
+  "into",
+  "is",
+  "it",
+  "its",
+  "just",
+  "may",
+  "me",
+  "might",
+  "more",
+  "most",
+  "must",
+  "my",
+  "no",
+  "not",
+  "now",
+  "of",
+  "off",
+  "on",
+  "once",
+  "only",
+  "or",
+  "other",
+  "our",
+  "out",
+  "over",
+  "own",
+  "same",
+  "she",
+  "should",
+  "so",
+  "some",
+  "such",
+  "than",
+  "that",
+  "the",
+  "their",
+  "them",
+  "then",
+  "there",
+  "these",
+  "they",
+  "this",
+  "those",
+  "through",
+  "to",
+  "too",
+  "under",
+  "up",
+  "us",
+  "very",
+  "was",
+  "we",
+  "were",
+  "what",
+  "when",
+  "where",
+  "which",
+  "while",
+  "who",
+  "why",
+  "will",
+  "with",
+  "would",
+  "you",
+  "your"
+]);
+function scoringTokens(text) {
+  return text.toLowerCase().normalize("NFD").replace(new RegExp("\\p{M}+", "gu"), "").split(/[^\p{L}\p{N}]+/u).filter((token) => token.length > 0);
+}
+function queryRankTokens(query) {
+  return scoringTokens(query).filter((token) => !QUERY_STOPWORDS.has(token));
+}
+function dedupeTerms(terms) {
+  const seen = /* @__PURE__ */ new Set();
+  const unique = [];
+  for (const term of terms) {
+    if (seen.has(term)) continue;
+    seen.add(term);
+    unique.push(term);
+  }
+  return unique;
+}
+var MAX_COVERAGE_FALLBACK_TERMS = 12;
+function quotedTerm(term) {
+  return `"${term.replace(/"/g, "")}"`;
+}
+function coverageFallbackMatch(terms) {
+  const quoted = terms.map(quotedTerm);
+  const pairs = [];
+  for (let left = 0; left < quoted.length; left += 1) {
+    for (let right = left + 1; right < quoted.length; right += 1) {
+      pairs.push(`(${quoted[left]} AND ${quoted[right]})`);
+    }
+  }
+  return pairs.join(" OR ");
+}
+function queryTerms(query) {
+  const seen = /* @__PURE__ */ new Set();
+  const terms = [];
+  for (const token of rawTokens(query)) {
+    if (QUERY_STOPWORDS.has(token) || seen.has(token)) continue;
+    seen.add(token);
+    terms.push(token);
+  }
+  return terms;
+}
+function tokenSet(text) {
+  return new Set(rawTokens(text));
+}
+function jaccard(left, right) {
+  const a = tokenSet(left);
+  const b = tokenSet(right);
+  if (a.size === 0 && b.size === 0) return 1;
+  let shared = 0;
+  for (const token of a) if (b.has(token)) shared += 1;
+  const union = a.size + b.size - shared;
+  return union === 0 ? 0 : shared / union;
+}
+function ftsRows(db, match, scope) {
+  const filter = compactionScopeClause(scope);
+  return db.prepare(`
+    SELECT c.*, bm25(claims_fts) AS rank
+    FROM claims_fts JOIN claims c ON c.rowid = claims_fts.rowid
+    WHERE claims_fts MATCH ? AND c.state IN ('committed','tentative')${filter.sql === "" ? "" : ` AND ${filter.sql}`}
+    ORDER BY rank LIMIT 20
+  `).all(match, ...filter.params);
+}
+var PROJECT_MATCH_BOOST = 1.1;
+var PROJECT_MISMATCH_FACTOR = 0.95;
+var RECENCY_TIE_BOOST = 0.05;
+var PHRASE_SCORE_BOOST = 1.5;
+var COVERAGE_SCORE_WEIGHT = 2;
+function provenanceCwd(provenance) {
+  if (provenance === "") return void 0;
+  try {
+    const parsed = JSON.parse(provenance);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return void 0;
+    const cwd = parsed.cwd;
+    return typeof cwd === "string" && cwd.trim() !== "" ? cwd : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function projectFactor(provenance, scopeCwd) {
+  if (scopeCwd === void 0 || scopeCwd === "") return 1;
+  const cwd = provenanceCwd(provenance);
+  if (cwd === void 0) return 1;
+  return cwd === scopeCwd ? PROJECT_MATCH_BOOST : PROJECT_MISMATCH_FACTOR;
+}
+function recencyFactor(stamp, oldest, newest) {
+  if (newest <= oldest) return 1;
+  return 1 + RECENCY_TIE_BOOST * ((stamp - oldest) / (newest - oldest));
+}
+function searchMemory(db, query, limit = 10, scope) {
+  const rankTerms = queryRankTokens(query);
+  const terms = dedupeTerms(rankTerms);
+  const match = sanitizeFtsQuery(query);
+  if (match === "" || terms.length === 0) return [];
+  if (!Number.isFinite(limit) || limit < 1) return [];
+  const take = Math.floor(limit);
+  let rows = ftsRows(db, match, scope);
+  if (rows.length === 0 && terms.length > 1) {
+    const fallbackTerms = terms.slice(0, MAX_COVERAGE_FALLBACK_TERMS);
+    const orMatch = terms.length === 2 ? fallbackTerms.map(quotedTerm).join(" OR ") : coverageFallbackMatch(fallbackTerms);
+    rows = ftsRows(db, orMatch, scope);
+  }
+  if (rows.length === 0) return [];
+  const phrase = rankTerms.join(" ");
+  const stamps = rows.map((row) => row.committed_at ?? row.created_at);
+  const oldest = Math.min(...stamps);
+  const newest = Math.max(...stamps);
+  return rows.map((row) => {
+    const factTokens = scoringTokens(row.fact);
+    const factTermSet = new Set(factTokens);
+    const matched = terms.reduce((count, term) => count + (factTermSet.has(term) ? 1 : 0), 0);
+    const coverage = matched / terms.length;
+    const exactPhrase = ` ${factTokens.join(" ")} `.includes(` ${phrase} `);
+    const stamp = row.committed_at ?? row.created_at;
+    const relevance = -row.rank * getOriginWeight(row.origin, row.source_trust) * (CATEGORY_BOOST[row.category] ?? 1);
+    return {
+      ...row,
+      matched,
+      exactPhrase,
+      stamp,
+      score: relevance * (1 + COVERAGE_SCORE_WEIGHT * coverage) * (exactPhrase ? PHRASE_SCORE_BOOST : 1) * projectFactor(row.provenance, scope?.cwd) * recencyFactor(stamp, oldest, newest)
+    };
+  }).sort((a, b) => b.matched - a.matched || Number(b.exactPhrase) - Number(a.exactPhrase) || b.score - a.score || b.stamp - a.stamp).slice(0, take);
+}
+function nearDuplicateRows(db, fact, scope) {
+  const terms = [...tokenSet(fact)];
+  if (terms.length === 0) return [];
+  const match = terms.map((t) => `"${t.replace(/"/g, "")}"`).join(" OR ");
+  const filter = compactionScopeClause(scope);
+  try {
+    return db.prepare(`
+      SELECT c.id, c.fact FROM claims_fts JOIN claims c ON c.rowid = claims_fts.rowid
+      WHERE claims_fts MATCH ? AND c.state IN ('committed','tentative')${filter.sql === "" ? "" : ` AND ${filter.sql}`}
+      ORDER BY c.created_at DESC LIMIT 50
+    `).all(match, ...filter.params);
+  } catch {
+    return [];
+  }
+}
+function nearDuplicateCandidates(db, fact, scope) {
+  return nearDuplicateRows(db, fact, scope).map((row) => row.fact);
+}
+function closestNearDuplicate(db, fact, scope, threshold, excludeId) {
+  let best;
+  for (const row of nearDuplicateRows(db, fact, scope)) {
+    if (row.id === excludeId) continue;
+    const similarity = jaccard(row.fact, fact);
+    if (similarity < threshold) continue;
+    if (best === void 0 || similarity > best.similarity) best = { id: row.id, fact: row.fact, similarity };
+  }
+  return best;
+}
+function fitToCharBudget(hits, budget) {
+  if (hits.length === 0) return { hits: [], omitted: 0 };
+  const limit = Number.isFinite(budget) && budget > 0 ? budget : 0;
+  const kept = [];
+  let used = 0;
+  for (const hit of hits) {
+    const cost = hit.fact.length;
+    if (kept.length > 0 && used + cost > limit) break;
+    kept.push(hit);
+    used += cost;
+  }
+  return { hits: kept, omitted: hits.length - kept.length };
+}
+
+// src/secret-guard.ts
+var SECRET_PATTERNS = [
+  /\bsk-[A-Za-z0-9_-]{12,}/u,
+  /\bghp_[A-Za-z0-9]{16,}/u,
+  /\bgithub_pat_[A-Za-z0-9_]{16,}/u,
+  /\bAKIA[0-9A-Z]{16}\b/u,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/u,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/u,
+  /\bBearer\s+\S{12,}/iu,
+  /(?<=(?:api(?:_|-)?key|token|secret|password|passwd|authorization)"?\s*[=:]\s*"?)[^\s,;'"]{6,}/iu
+];
+function containsSecret(text) {
+  if (typeof text !== "string" || text.length === 0) return false;
+  try {
+    return SECRET_PATTERNS.some((pattern) => pattern.test(text));
+  } catch {
+    return false;
+  }
+}
+
+// src/session-authority.ts
+function classifySessionAuthority(header) {
+  if (header === void 0 || header === null || typeof header !== "object" || Array.isArray(header)) {
+    return { kind: "missing" };
+  }
+  const rawParent = header.parentSession;
+  const hasParentField = rawParent !== void 0;
+  const usableParent = typeof rawParent === "string" && rawParent.trim() !== "" ? rawParent : void 0;
+  const rawOrigin = header.origin;
+  const isSubagentOrigin = rawOrigin === "subagent";
+  const hasUnexpectedOrigin = rawOrigin !== void 0 && !isSubagentOrigin;
+  const rawDepth = header.delegationDepth;
+  const isValidDepth = typeof rawDepth === "number" && Number.isSafeInteger(rawDepth) && rawDepth >= 0;
+  const hasInvalidDepth = rawDepth !== void 0 && !isValidDepth;
+  const hasPositiveDepth = isValidDepth && rawDepth > 0;
+  const rawSeeded = header.isSeeded;
+  const hasInvalidSeeded = rawSeeded !== void 0 && typeof rawSeeded !== "boolean";
+  const depth = hasPositiveDepth ? rawDepth : 1;
+  if (hasUnexpectedOrigin || hasInvalidDepth || hasInvalidSeeded) {
+    return {
+      kind: "delegated",
+      ...usableParent !== void 0 ? { parentSessionId: usableParent } : {},
+      depth,
+      reason: "ambiguous session lineage"
+    };
+  }
+  if (hasParentField && usableParent === void 0) {
+    return {
+      kind: "delegated",
+      depth,
+      reason: "unusable parentSession"
+    };
+  }
+  if (isSubagentOrigin || hasPositiveDepth) {
+    return {
+      kind: "delegated",
+      ...usableParent !== void 0 ? { parentSessionId: usableParent } : {},
+      depth,
+      reason: usableParent === void 0 ? isSubagentOrigin ? "subagent origin without usable parentSession" : "positive delegationDepth without usable parentSession" : isSubagentOrigin ? "subagent origin" : "positive delegationDepth"
+    };
+  }
+  if (usableParent !== void 0) {
+    if (rawSeeded === true) return { kind: "root" };
+    return {
+      kind: "delegated",
+      parentSessionId: usableParent,
+      depth,
+      reason: "parentSession without seed lineage"
+    };
+  }
+  return { kind: "root" };
+}
+function isDelegatedSession(header) {
+  return classifySessionAuthority(header).kind !== "root";
+}
+
+// src/compaction-facts.ts
+var CATEGORY_BY_KIND = {
+  decision: "ARCHITECTURE",
+  constraint: "PROJECT",
+  requirement: "PROJECT",
+  fact: "PROJECT"
+};
+function summaryText(summary) {
+  if (!Array.isArray(summary)) return "";
+  let text = "";
+  for (const block of summary) {
+    if (block !== null && typeof block === "object" && block.type === "text") {
+      const value = block.text;
+      if (typeof value === "string") text += value;
+    }
+  }
+  return text;
+}
+function keyOf(sessionId, compactionId) {
+  return `${sessionId}\0${compactionId}`;
+}
+function registerCompactionFacts(ctx, db, pipeline, config) {
+  const held = /* @__PURE__ */ new Map();
+  const warned = /* @__PURE__ */ new Set();
+  let disposed = false;
+  const warnOnce = (key, detail) => {
+    if (warned.has(key)) return;
+    warned.add(key);
+    try {
+      const message = detail instanceof Error ? detail.message : String(detail);
+      ctx.logger?.warn(`enpoi-memory: compaction facts for ${key.replace("\0", "/")} skipped: ${message}`);
+    } catch {
+    }
+  };
+  const write = async (record) => {
+    const key = keyOf(record.sessionId, record.compactionId);
+    try {
+      if (disposed) return;
+      const scope = { cwd: record.cwd, scopeCompaction: config.scopeCompactionFactsToWorkspace };
+      const threshold = config.compactionFactsNearDuplicate;
+      const accepted = [];
+      for (const fact of record.facts) {
+        if (containsSecret(fact.text)) continue;
+        if (accepted.some((claim) => jaccard(claim.fact, fact.text) >= threshold)) continue;
+        const existing = nearDuplicateCandidates(db, fact.text, scope);
+        if (existing.some((text) => jaccard(text, fact.text) >= threshold)) continue;
+        accepted.push({ fact: fact.text, category: CATEGORY_BY_KIND[fact.kind], tags: `compaction ${fact.kind}` });
+      }
+      if (accepted.length === 0) return;
+      const provenance = JSON.stringify({
+        source: "compaction",
+        sessionId: record.sessionId,
+        compactionId: record.compactionId,
+        cwd: record.cwd,
+        shadowedRange: { start: record.shadowedRange.start, end: record.shadowedRange.end },
+        summaryRoute: `${record.provider}/${record.model}`
+      });
+      const options = { origin: "compaction", trust: "untrusted_external", provenance };
+      await pipeline.intake(accepted, options);
+    } catch (error) {
+      warnOnce(key, error);
+    }
+  };
+  const onSummary = (session, event) => {
+    if (!config.compactionFacts) return;
+    const data = event.data;
+    if (data.summarizationFailure !== void 0 && data.provider === "" && data.model === "") return;
+    if (isDelegatedSession(session.header) && !config.compactionFactsIncludeChildSessions) return;
+    const facts = parseDurableFacts(summaryText(data.summary)).slice(0, config.compactionFactsMax);
+    if (facts.length === 0) return;
+    held.set(keyOf(session.id, data.compactionId), {
+      sessionId: session.id,
+      compactionId: data.compactionId,
+      cwd: session.header.cwd ?? "",
+      shadowedRange: { start: data.shadowedRange.start, end: data.shadowedRange.end },
+      provider: data.provider,
+      model: data.model,
+      facts
+    });
+  };
+  const onEnd = (session, event) => {
+    const key = keyOf(session.id, event.data.compactionId);
+    const record = held.get(key);
+    if (record === void 0) return;
+    held.delete(key);
+    if (event.data.error !== void 0) return;
+    setImmediate(() => {
+      void write(record);
+    });
+  };
+  ctx.on("session/event", (session, event) => {
+    try {
+      if (event.type === "compaction/summary") onSummary(session, event);
+      else if (event.type === "compaction/end") onEnd(session, event);
+    } catch (error) {
+      let key = "unknown";
+      try {
+        const compactionId = event.data?.compactionId;
+        key = keyOf(session.id, String(compactionId ?? "unknown"));
+      } catch {
+      }
+      warnOnce(key, error);
+    }
+  });
+  ctx.on("session/disposed", (session) => {
+    const prefix = `${session.id}\0`;
+    for (const key of held.keys()) if (key.startsWith(prefix)) held.delete(key);
+  });
+  return () => {
+    disposed = true;
+    held.clear();
+  };
+}
+
 // src/db.ts
 import { DatabaseSync } from "node:sqlite";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 var CATEGORIES = ["RULES", "ARCHITECTURE", "CONSTRAINTS", "CONFIG_VALUES", "NAMING", "PROJECT"];
 var KEEPER_ALLOWED = /* @__PURE__ */ new Set(["ARCHITECTURE", "CONFIG_VALUES", "PROJECT"]);
+var AUTOMATED_ORIGINS = /* @__PURE__ */ new Set(["keeper", "compaction"]);
 function memoryDbPath() {
-  return process.env.DSH_MEMORY_DB ?? path.join(os.homedir(), ".dsh", "memory.db");
+  return process.env.DSH_MEMORY_DB ?? path.join(process.env.DSH_HOME || path.join(os.homedir(), ".dsh"), "memory.db");
 }
 var SCHEMA = `
 CREATE TABLE IF NOT EXISTS claims (
@@ -41,7 +588,9 @@ CREATE TRIGGER IF NOT EXISTS claims_au AFTER UPDATE ON claims BEGIN
 END;
 `;
 function openMemoryDb() {
-  const db = new DatabaseSync(memoryDbPath());
+  const file = memoryDbPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
   db.exec("PRAGMA journal_mode=WAL;");
   db.exec("PRAGMA busy_timeout=5000;");
   db.exec(SCHEMA);
@@ -90,9 +639,10 @@ function makePipeline(db) {
         for (const c of claims) {
           const fact = String(c.fact ?? "").trim();
           if (fact.length === 0 || fact.length > FACT_CAP) continue;
+          if (containsSecret(fact)) continue;
           let category = String(c.category ?? "PROJECT").toUpperCase();
           if (!CATEGORIES.includes(category)) category = "PROJECT";
-          if (opts.origin === "keeper" && !KEEPER_ALLOWED.has(category)) category = "PROJECT";
+          if (AUTOMATED_ORIGINS.has(opts.origin) && !KEEPER_ALLOWED.has(category)) category = "PROJECT";
           const hash = claimHash(fact, category);
           const existing = db.prepare("SELECT * FROM claims WHERE id = ?").get(`claim-${hash}`);
           if (existing !== void 0) {
@@ -153,9 +703,16 @@ function makePipeline(db) {
     });
   }
   async function confirm(id) {
-    const row = get(id);
-    if (row === void 0) return null;
-    return graduate(id);
+    return mutex.run(() => {
+      let out = null;
+      txn(() => {
+        const row = get(id);
+        if (row === void 0 || row.state !== "tentative") return;
+        db.prepare(`UPDATE claims SET state = 'committed', source_trust = 'operator', committed_at = ? WHERE id = ?`).run(Date.now(), id);
+        out = get(id) ?? null;
+      });
+      return out;
+    });
   }
   async function rescind(id, reason) {
     return mutex.run(() => {
@@ -173,7 +730,56 @@ function makePipeline(db) {
     return mutex.run(() => {
       let n = 0;
       txn(() => {
-        const res = db.prepare(`UPDATE claims SET state = 'orphaned_cancelled' WHERE state = 'tentative'`).run();
+        const res = db.prepare(`
+          UPDATE claims SET state = 'orphaned_cancelled'
+          WHERE state = 'tentative'
+            AND CASE
+              WHEN json_valid(provenance) THEN
+                COALESCE(
+                  json_type(provenance) = 'object'
+                  AND (
+                    (
+                      origin = 'compaction'
+                      AND json_type(provenance, '$.source') = 'text'
+                      AND json_extract(provenance, '$.source') = 'compaction'
+                      AND json_type(provenance, '$.compactionId') = 'text'
+                      AND length(trim(
+                        json_extract(provenance, '$.compactionId'),
+                        char(9) || char(10) || char(11) || char(12) || char(13) || ' '
+                      )) > 0
+                    )
+                    OR
+                    (
+                      origin = 'keeper'
+                      AND json_type(provenance, '$.source') = 'text'
+                      AND json_extract(provenance, '$.source') = 'keeper'
+                      AND json_type(provenance, '$.sessionId') = 'text'
+                      AND length(trim(
+                        json_extract(provenance, '$.sessionId'),
+                        char(9) || char(10) || char(11) || char(12) || char(13) || ' '
+                      )) > 0
+                      AND json_type(provenance, '$.batchBasedOnSeq') = 'integer'
+                      AND json_extract(provenance, '$.batchBasedOnSeq') >= 0
+                      AND json_type(provenance, '$.settled') = 'true'
+                    )
+                    OR
+                    (
+                      (origin = 'worker' OR substr(origin, 1, 7) = 'worker:')
+                      AND json_type(provenance, '$.source') = 'text'
+                      AND json_extract(provenance, '$.source') = 'memory_save'
+                      AND json_type(provenance, '$.sessionId') = 'text'
+                      AND length(trim(
+                        json_extract(provenance, '$.sessionId'),
+                        char(9) || char(10) || char(11) || char(12) || char(13) || ' '
+                      )) > 0
+                      AND json_type(provenance, '$.settled') = 'true'
+                    )
+                  ),
+                  0
+                )
+              ELSE 0
+            END = 0
+        `).run();
         n = Number(res?.changes ?? 0);
       });
       return n;
@@ -181,95 +787,87 @@ function makePipeline(db) {
   }
   function list(filter) {
     if (filter?.category !== void 0 && filter?.state !== void 0) {
-      return db.prepare(`SELECT * FROM claims WHERE category = ? AND state = ? ORDER BY created_at DESC`).all(filter.category, filter.state);
+      return db.prepare(`SELECT * FROM claims WHERE category = ? AND state = ? ORDER BY created_at DESC, rowid DESC`).all(filter.category, filter.state);
     }
     if (filter?.category !== void 0) {
-      return db.prepare(`SELECT * FROM claims WHERE category = ? ORDER BY created_at DESC`).all(filter.category);
+      return db.prepare(`SELECT * FROM claims WHERE category = ? ORDER BY created_at DESC, rowid DESC`).all(filter.category);
     }
     if (filter?.state !== void 0) {
-      return db.prepare(`SELECT * FROM claims WHERE state = ? ORDER BY created_at DESC`).all(filter.state);
+      return db.prepare(`SELECT * FROM claims WHERE state = ? ORDER BY created_at DESC, rowid DESC`).all(filter.state);
     }
-    return db.prepare(`SELECT * FROM claims ORDER BY created_at DESC LIMIT 200`).all();
+    return db.prepare(`SELECT * FROM claims ORDER BY created_at DESC, rowid DESC LIMIT 200`).all();
   }
   return { intake, graduate, confirm, rescind, reconcileBoot, list, get, stateOf };
 }
 
-// src/retriever.ts
-import { readOrchestrationDocument } from "dsh-enpoi-contracts";
-var MEMORY_PARAM_DEFAULTS = {
-  retrieverTopK: 10,
-  retrieverCharBudget: 1200
-};
-function getMemoryParams(ctx) {
-  const d = MEMORY_PARAM_DEFAULTS;
-  try {
-    const settings = ctx?.get?.("settings");
-    const doc = readOrchestrationDocument(settings);
-    const p = doc?.parameters?.memory;
-    if (p === void 0 || typeof p !== "object") return d;
-    const clamp = (v, fallback, min, max) => typeof v === "number" && !Number.isNaN(v) ? Math.min(max, Math.max(min, v)) : fallback;
-    return {
-      retrieverTopK: clamp(p.retrieverTopK, d.retrieverTopK, 1, 20),
-      retrieverCharBudget: clamp(p.retrieverCharBudget, d.retrieverCharBudget, 200, 4e3)
-    };
-  } catch {
-    return d;
-  }
-}
-function getOriginWeight(origin, trust) {
-  if (trust === "operator" || origin === "orchestrator") return 1.5;
-  if (origin.startsWith("worker")) return 1.2;
-  if (origin === "keeper") return 1;
-  if (origin === "legacy") return 1;
-  return 1;
-}
-var CATEGORY_BOOST = {
-  RULES: 1.4,
-  CONSTRAINTS: 1.3,
-  ARCHITECTURE: 1.2,
-  NAMING: 1.1,
-  CONFIG_VALUES: 1,
-  PROJECT: 0.9
-};
-function sanitizeFtsQuery(query) {
-  const terms = query.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).map((t) => t.trim()).filter((t) => t.length >= 2);
-  if (terms.length === 0) return "";
-  return terms.map((t) => `"${t.replace(/"/g, "")}"`).join(" AND ");
-}
-function searchMemory(db, query, limit = 10) {
-  const terms = query.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).map((t) => t.trim()).filter((t) => t.length >= 2);
-  const match = sanitizeFtsQuery(query);
-  if (match === "") return [];
-  let rows = db.prepare(`
-    SELECT c.*, bm25(claims_fts) AS rank
-    FROM claims_fts JOIN claims c ON c.rowid = claims_fts.rowid
-    WHERE claims_fts MATCH ? AND c.state IN ('committed','tentative')
-    ORDER BY rank LIMIT 20
-  `).all(match);
-  if (rows.length === 0 && terms.length > 1) {
-    const orMatch = terms.map((t) => `"${t.replace(/"/g, "")}"`).join(" OR ");
-    rows = db.prepare(`
-      SELECT c.*, bm25(claims_fts) AS rank
-      FROM claims_fts JOIN claims c ON c.rowid = claims_fts.rowid
-      WHERE claims_fts MATCH ? AND c.state IN ('committed','tentative')
-      ORDER BY rank LIMIT 20
-    `).all(orMatch);
-  }
-  return rows.map((r) => ({
-    ...r,
-    score: -r.rank * getOriginWeight(r.origin, r.source_trust) * (CATEGORY_BOOST[r.category] ?? 1)
-  })).sort((a, b) => b.score - a.score).slice(0, limit);
-}
-
 // src/tools.ts
-function registerMemoryTools(ctx, db, pipeline) {
+function savedAt(claim) {
+  const stamp = claim.committed_at ?? claim.created_at;
+  const date = new Date(stamp);
+  return Number.isNaN(date.getTime()) ? "" : date.toISOString().slice(0, 10);
+}
+function renderFact(fact) {
+  return /[\r\n]/.test(fact) ? JSON.stringify(fact) : fact;
+}
+var DELEGATED_SESSION_DENIED = "delegated_session_denied";
+var ROOT_SESSION_REQUIRED = "root_session_required";
+function rootOnlyDenial(exec, action) {
+  const authority = classifySessionAuthority(exec?.agent?.session?.header);
+  if (authority.kind === "missing") {
+    return {
+      code: ROOT_SESSION_REQUIRED,
+      note: `Memory ${action} requires a trusted root session context; no database write was made.`
+    };
+  }
+  if (authority.kind === "root") return void 0;
+  return {
+    code: DELEGATED_SESSION_DENIED,
+    note: action === "confirmation" ? "Delegated sessions cannot confirm memory facts; the root session must accept the fact before it gains operator trust." : "Delegated sessions cannot rescind memory facts; the root session must decide whether to tombstone the fact."
+  };
+}
+function memorySearchLimit(value, max) {
+  if (value === void 0) return max;
+  const requested = Number(value);
+  if (!Number.isFinite(requested) || requested < 1) return max;
+  return Math.min(max, Math.floor(requested));
+}
+function memorySaveAuthority(exec, authority) {
+  const session = exec?.agent?.session;
+  const header = session?.header;
+  const role = header?.agentPreset?.trim();
+  const provenance = {
+    source: "memory_save",
+    sessionId: session?.id ?? "",
+    cwd: header?.cwd ?? ""
+  };
+  if (authority.kind === "root") {
+    return { origin: "orchestrator", trust: "operator", provenance: JSON.stringify(provenance) };
+  }
+  provenance.parentSessionId = authority.parentSessionId ?? "";
+  const agentRole = role !== void 0 && role !== "" ? role : "worker";
+  provenance.agentRole = agentRole;
+  provenance.settled = true;
+  const callId = exec?.callId;
+  if (typeof callId === "string" && callId !== "") provenance.callId = callId;
+  return {
+    origin: agentRole === "worker" ? "worker" : `worker:${agentRole}`,
+    trust: "untrusted_external",
+    provenance: JSON.stringify(provenance)
+  };
+}
+function registerMemoryTools(ctx, db, pipeline, config = resolveMemoryConfig(void 0)) {
   ctx.tools.register({
     name: "memory_save",
     description: [
-      "Save a durable project fact to cross-session memory.",
-      "Use for: project rules, architecture decisions, constraints, config values, naming conventions,",
-      "facts a FUTURE session must know. The fact is stored with operator trust (authoritative).",
-      "Keep it short (\u2264400 chars) and self-contained."
+      "Save one durable project fact to cross-session memory. A root session saves with operator trust (authoritative);",
+      "a subagent child saves as tentative worker:<role> until a root session confirms it.",
+      "Call it when the session settles something a FUTURE session must know and would otherwise re-derive:",
+      "a project rule, an architecture decision with its reason, a constraint, a config value, a naming convention,",
+      "or an exact path/command/identifier. Compaction already saves the checkpoint's durable facts automatically;",
+      "save what it cannot see \u2014 a decision you just made, a correction from the operator, a verified command.",
+      "One self-contained sentence, \u2264400 chars, no secrets or personal data.",
+      "A fact that looks like a credential or secret is rejected and never stored; the same fact text and category are stored once.",
+      "A saved fact whose tokens closely match an existing active fact is still saved, and the result names the closest existing id."
     ].join(" "),
     parameters: {
       type: "object",
@@ -287,27 +885,49 @@ function registerMemoryTools(ctx, db, pipeline) {
         properties: { saved: { type: "boolean" }, id: { type: "string" }, state: { type: "string" }, note: { type: "string" } },
         required: ["saved"]
       },
-      render: (_a, v) => [{ type: "text", text: v.saved ? `Memory saved: ${String(v.id)} (${String(v.state)})` : `Memory NOT saved \u2014 ${String(v.note ?? "")}` }]
+      render: (_a, raw) => {
+        const v = raw;
+        return [{ type: "text", text: v.saved ? `Memory saved: ${String(v.id)} (${String(v.state)})` : `Memory NOT saved \u2014 ${String(v.note ?? "")}` }];
+      }
     },
     isConcurrencySafe: () => true,
-    async execute(args) {
+    async execute(args, exec) {
+      const sessionAuthority = classifySessionAuthority(exec?.agent?.session?.header);
+      if (sessionAuthority.kind === "missing") {
+        return { saved: false, note: "Memory save requires a trusted session context; no database write was made." };
+      }
+      const authority = memorySaveAuthority(exec, sessionAuthority);
+      const fact = String(args.fact ?? "").trim();
+      if (containsSecret(fact)) return { saved: false, note: "rejected: looks like a credential or secret" };
       const inserted = await pipeline.intake(
-        [{ fact: String(args.fact ?? ""), category: String(args.category ?? "PROJECT"), tags: String(args.tags ?? "") }],
-        { origin: "orchestrator", trust: "operator" }
+        [{ fact, category: String(args.category ?? "PROJECT"), tags: String(args.tags ?? "") }],
+        { origin: authority.origin, trust: authority.trust, provenance: authority.provenance }
       );
-      if (inserted.length === 0) return { saved: false, note: "Duplicate or invalid fact (already known / empty / >400 chars)" };
+      if (inserted.length === 0) return { saved: false, note: "Duplicate or invalid fact (already known / empty / >400 chars / rejected)" };
       const c = inserted[0];
-      return { saved: true, id: c.id, state: c.state, note: `Saved as ${c.id} (${c.category})` };
+      const scope = { cwd: exec?.agent?.session?.header?.cwd, scopeCompaction: config.scopeCompactionFactsToWorkspace };
+      const near = closestNearDuplicate(db, fact, scope, config.compactionFactsNearDuplicate, c.id);
+      const note = near === void 0 ? `Saved as ${c.id} (${c.category})` : `Saved as ${c.id} (${c.category}); closest existing fact ${near.id} is a near-match (Jaccard ${near.similarity.toFixed(2)}) \u2014 confirm both should stay`;
+      return { saved: true, id: c.id, state: c.state, note };
     }
   });
   ctx.tools.register({
     name: "memory_search",
-    description: "Search cross-session memory for facts relevant to a query. Returns matching facts (never injects).",
+    description: [
+      "Search cross-session memory. Call it when starting a task, returning to a subsystem,",
+      "or before re-deriving a decision: it returns saved facts plus the durable facts each compaction extracted,",
+      "each with id, category, origin (memory_save | compaction | keeper | worker:<role>), save date, state, and trust so you can weigh them.",
+      "Hits are coverage-ranked: facts matching more query terms come first, exact phrases break ties, and the caller's",
+      "project cwd plus recency provide bounded tie-breaks. Results are capped by the configured top-K and by a",
+      "character budget over the fact text; the render names how many matches the budget left out, so refine the query",
+      "instead of assuming the omitted facts do not exist. Tentative claims are unconfirmed; verify before relying on them.",
+      "Nothing is injected \u2014 this is the only way memory reaches you. Compaction facts are scoped to the caller's workspace."
+    ].join(" "),
     parameters: {
       type: "object",
       properties: {
         query: { type: "string", description: "What you are looking for \u2014 natural language or keywords" },
-        limit: { type: "number", description: "Max results (default 8, max 10)" }
+        limit: { type: "integer", description: "Max results (clamped to the configured top-K)" }
       },
       required: ["query"]
     },
@@ -316,27 +936,64 @@ function registerMemoryTools(ctx, db, pipeline) {
         type: "object",
         additionalProperties: false,
         properties: {
-          facts: { type: "array", items: { type: "object", additionalProperties: false, properties: { id: { type: "string" }, category: { type: "string" }, state: { type: "string" }, trust: { type: "string" }, fact: { type: "string" } }, required: ["id", "fact"] } },
+          facts: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                id: { type: "string" },
+                category: { type: "string" },
+                origin: { type: "string" },
+                savedAt: { type: "string" },
+                state: { type: "string" },
+                trust: { type: "string" },
+                fact: { type: "string" }
+              },
+              required: ["id", "fact"]
+            }
+          },
+          omitted: { type: "integer" },
           note: { type: "string" }
         },
         required: ["facts"]
       },
-      render: (_a, v) => [{ type: "text", text: (Array.isArray(v.facts) ? v.facts.map((f) => `\u2022 ${f.id} ${f.category} \u2014 ${f.fact}`) : []).join("\n") || "No matching memory." }]
+      // C4: `• <id> <category> [<origin> <savedAt>] state=<state> trust=<trust> — <fact>`.
+      render: (_a, raw) => {
+        const v = raw;
+        const lines = Array.isArray(v.facts) ? v.facts.map((f) => `\u2022 ${f.id} ${f.category} [${f.origin} ${f.savedAt}] state=${f.state} trust=${f.trust} \u2014 ${renderFact(f.fact)}`) : [];
+        const text = lines.join("\n") || "No matching memory.";
+        const omitted = typeof v.omitted === "number" ? v.omitted : 0;
+        return [{ type: "text", text: omitted > 0 ? `${text}
+\u2026 ${omitted} more matches omitted by the character budget; refine the query` : text }];
+      }
     },
     isConcurrencySafe: () => true,
-    async execute(args) {
+    async execute(args, exec) {
       const params = getMemoryParams(ctx);
-      const hits = searchMemory(db, String(args.query ?? ""), Math.min(Number(args.limit ?? params.retrieverTopK) || params.retrieverTopK, params.retrieverTopK));
+      const limit = memorySearchLimit(args.limit, params.retrieverTopK);
+      const scope = { cwd: exec?.agent?.session.header.cwd, scopeCompaction: config.scopeCompactionFactsToWorkspace };
+      const hits = searchMemory(db, String(args.query ?? ""), limit, scope);
       if (hits.length === 0) return { facts: [], note: "No matching memory." };
+      const fit = fitToCharBudget(hits, params.retrieverCharBudget);
       return {
-        facts: hits.map((h) => ({ id: h.id, category: h.category, state: h.state, trust: h.source_trust, fact: h.fact })),
-        note: `${hits.length} fact(s)`
+        facts: fit.hits.map((h) => ({
+          id: h.id,
+          category: h.category,
+          origin: h.origin,
+          savedAt: savedAt(h),
+          state: h.state,
+          trust: h.source_trust,
+          fact: h.fact
+        })),
+        ...fit.omitted > 0 ? { omitted: fit.omitted } : {},
+        note: fit.omitted > 0 ? `${fit.hits.length} fact(s); ${fit.omitted} omitted by the character budget` : `${fit.hits.length} fact(s)`
       };
     }
   });
   ctx.tools.register({
     name: "memory_rescind",
-    description: "Retract a saved memory fact (tombstone \u2014 it will never be injected into future turns).",
+    description: "Retract a saved memory fact (tombstone \u2014 it will never be injected into future turns). Root sessions only; a delegated subagent must report the fact to its parent instead.",
     parameters: {
       type: "object",
       properties: {
@@ -349,20 +1006,25 @@ function registerMemoryTools(ctx, db, pipeline) {
       schema: {
         type: "object",
         additionalProperties: false,
-        properties: { rescinded: { type: "boolean" }, note: { type: "string" } },
+        properties: { rescinded: { type: "boolean" }, code: { type: "string" }, note: { type: "string" } },
         required: ["rescinded"]
       },
-      render: (_a, v) => [{ type: "text", text: v.rescinded ? "Memory fact rescinded (tombstoned)." : String(v.note ?? "Not rescinded.") }]
+      render: (_a, raw) => {
+        const v = raw;
+        return [{ type: "text", text: v.rescinded ? "Memory fact rescinded (tombstoned)." : String(v.note ?? "Not rescinded.") }];
+      }
     },
     isConcurrencySafe: () => true,
-    async execute(args) {
+    async execute(args, exec) {
+      const denial = rootOnlyDenial(exec, "rescission");
+      if (denial !== void 0) return { rescinded: false, ...denial };
       const ok = await pipeline.rescind(String(args.id ?? ""), String(args.reason ?? ""));
       return ok ? { rescinded: true } : { rescinded: false, note: `No active fact with id ${String(args.id)}` };
     }
   });
   ctx.tools.register({
     name: "memory_confirm",
-    description: "Explicitly confirm/graduate a tentative (untrusted) memory fact after verifying it. Operator action \u2014 use only on facts you or the operator verified. Facts saved with memory_save are already committed; confirmation applies to tentative chat-sourced claims.",
+    description: "Explicitly confirm a tentative (untrusted) memory fact. Commits it with the operator trust label and a fresh commit time; use only after verifying the fact. Root sessions only: a delegated subagent must report the fact to its parent, which decides whether to confirm. Facts saved with memory_save in a root session are already committed; confirmation applies to tentative claims.",
     parameters: {
       type: "object",
       properties: {
@@ -374,13 +1036,18 @@ function registerMemoryTools(ctx, db, pipeline) {
       schema: {
         type: "object",
         additionalProperties: false,
-        properties: { confirmed: { type: "boolean" }, id: { type: "string" }, state: { type: "string" }, note: { type: "string" } },
+        properties: { confirmed: { type: "boolean" }, id: { type: "string" }, state: { type: "string" }, code: { type: "string" }, note: { type: "string" } },
         required: ["confirmed"]
       },
-      render: (_a, v) => [{ type: "text", text: v.confirmed ? `Memory confirmed: ${String(v.id)} \u2192 ${String(v.state)}` : String(v.note ?? "Not confirmed.") }]
+      render: (_a, raw) => {
+        const v = raw;
+        return [{ type: "text", text: v.confirmed ? `Memory confirmed: ${String(v.id)} \u2192 ${String(v.state)}` : String(v.note ?? "Not confirmed.") }];
+      }
     },
     isConcurrencySafe: () => true,
-    async execute(args) {
+    async execute(args, exec) {
+      const denial = rootOnlyDenial(exec, "confirmation");
+      if (denial !== void 0) return { confirmed: false, ...denial };
       const id = String(args.id ?? "");
       const row = await pipeline.confirm(id);
       if (row !== null) return { confirmed: true, id: row.id, state: row.state };
@@ -401,18 +1068,30 @@ function registerMemoryTools(ctx, db, pipeline) {
 // src/index.ts
 var name = "enpoi-memory";
 var inject = ["tools"];
-function apply(ctx) {
+var Config = Schema.object({
+  compactionFacts: Schema.boolean().default(true),
+  compactionFactsIncludeChildSessions: Schema.boolean().default(false),
+  compactionFactsMax: Schema.natural().min(1).max(40).default(12),
+  compactionFactsNearDuplicate: Schema.number().step(0.01).min(0.5).max(1).default(0.8),
+  scopeCompactionFactsToWorkspace: Schema.boolean().default(true)
+});
+function apply(ctx, config = {}) {
+  const cfg = resolveMemoryConfig(config);
   const db = openMemoryDb();
   const pipeline = makePipeline(db);
   void pipeline.reconcileBoot().then((n) => {
     if (n > 0) ctx.logger?.warn(`enpoi-memory: boot reconciled ${n} tentative claim(s) \u2192 orphaned_cancelled`);
   });
-  registerMemoryTools(ctx, db, pipeline);
+  registerMemoryTools(ctx, db, pipeline, cfg);
+  if (cfg.compactionFacts) ctx.effect(() => registerCompactionFacts(ctx, db, pipeline, cfg));
 }
 export {
+  Config,
+  MEMORY_CONFIG_DEFAULTS,
   apply,
   inject,
   makePipeline,
   name,
-  openMemoryDb
+  openMemoryDb,
+  resolveMemoryConfig
 };

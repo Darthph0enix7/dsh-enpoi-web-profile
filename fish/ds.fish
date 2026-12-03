@@ -1,9 +1,76 @@
+# One hostname resolution chain shared with the installer (scripts/install.sh
+# host_short_name): `hostname -s`, then `hostname`, then `uname -n`, trimmed to
+# the first label so an FQDN host still matches its `<short>.yaml` device patch.
+function __ds_short_host
+    set -l host (hostname -s 2>/dev/null; or hostname 2>/dev/null; or uname -n 2>/dev/null)
+    if test -n "$host"
+        set host (string replace -r '\..*$' '' -- $host)
+    end
+    if test -z "$host"
+        set host this-host
+    end
+    printf '%s' "$host"
+end
+
+# Report whether the installed web service trusts the tailnet HTTPS authority.
+# Reads the service definition only: a rewrite needs a restart, which this
+# helper never performs behind the operator's back.
+function __ds_tailnet_trust_check --argument-names fqdn port
+    if test -z "$fqdn"
+        echo "  ⚠️  Could not derive the MagicDNS FQDN; if the HTTPS origin answers 403, add --trusted-host <device>.<tailnet>.ts.net:$port to the web command."
+        return 0
+    end
+    set -l unit ""
+    if test $g_is_linux -eq 1
+        set unit "$HOME/.config/systemd/user/dsh-web.service"
+    else
+        set -l candidates $HOME/Library/LaunchAgents/*dsh*.plist
+        if test (count $candidates) -ge 1; and test -f "$candidates[1]"
+            set unit "$candidates[1]"
+        end
+    end
+    if test -z "$unit"; or not test -f "$unit"
+        echo "  ⚠️  No web service file found to verify the trusted host; if the HTTPS origin answers 403, add --trusted-host $fqdn:$port."
+        return 0
+    end
+    if grep -qF -- "--trusted-host $fqdn:$port" "$unit"; or grep -qF -- "<string>$fqdn:$port</string>" "$unit"
+        echo "  ✔ Web service trusts $fqdn:$port"
+        return 0
+    end
+    echo "  ⚠️  The web service does not trust $fqdn:$port; the HTTPS origin will answer 403."
+    echo "      Fix: dsh service install   (regenerates the unit with --trusted-host $fqdn:$port and restarts)"
+    echo "      Operator-managed unit? Add --trusted-host $fqdn:$port to its web command and restart it."
+    return 0
+end
+
 function ds --description "Enpoi Harness (DeepSeek Harness) CLI & Service Controller"
     set -g g_dsh_home "$HOME/.dsh"
     set -g g_local_url "http://127.0.0.1:3080"
-    set -g g_tailnet_url "https://serverlocal.pike-acrux.ts.net:8443"
     set -g g_dsh_bin "$HOME/.local/bin/dsh"
     set -g g_dsh_repo "$HOME/deepseek-harness"
+
+    # Tailnet endpoints are per-device: DSH_TAILNET_URL wins, otherwise derive
+    # this node's MagicDNS name and IPv4 from Tailscale. No Tailscale on this
+    # machine → both stay empty and the CLI falls back to the local URL.
+    # DSH_TAILNET_PORT (default 8443) is the HTTPS port the harness OWNS on this
+    # device: `ds serve` claims it and the installer's dsh-tailnet unit
+    # re-claims it on every start. Another service holding the port is a
+    # misconfiguration, not a reason to move the harness.
+    set -g g_tailnet_port 8443
+    if set -q DSH_TAILNET_PORT; and test -n "$DSH_TAILNET_PORT"
+        set g_tailnet_port "$DSH_TAILNET_PORT"
+    end
+    set -g g_tailnet_url "$DSH_TAILNET_URL"
+    set -g g_tailnet_ip ""
+    if command -v tailscale >/dev/null 2>&1
+        set g_tailnet_ip (tailscale ip -4 2>/dev/null | head -1)
+        if test -z "$g_tailnet_url"
+            set -l ts_dns (string match -r '"DNSName"\s*:\s*"([^"]+)"' (tailscale status --json 2>/dev/null))
+            if test (count $ts_dns) -ge 2
+                set g_tailnet_url "https://"(string replace -r '\.$' '' -- $ts_dns[2])":$g_tailnet_port"
+            end
+        end
+    end
 
     set -l os (uname)
     set -g g_is_darwin 0
@@ -54,6 +121,96 @@ function ds --description "Enpoi Harness (DeepSeek Harness) CLI & Service Contro
             mkdir -p "$target"
             cp -r "$src"/* "$target/" 2>/dev/null; or true
         end
+    end
+
+    # Node for every JS CLI: PATH first, then the installer's version-independent
+    # runtime link ($PREFIX/runtime/node/current), then nvm. An explicit
+    # DSH_NODE_VERSION pins one; the version comparison picks the newest
+    # install otherwise, so a Node bump cannot orphan a subcommand behind a
+    # stale v-pin. Prints the path; non-zero when no usable Node exists.
+    function __ds_resolve_node
+        set -l node_bin (command -v node 2>/dev/null)
+        if test -n "$node_bin"
+            printf '%s\n' "$node_bin"
+            return 0
+        end
+        if test -x "$g_dsh_home/runtime/node/current/bin/node"
+            printf '%s\n' "$g_dsh_home/runtime/node/current/bin/node"
+            return 0
+        end
+        if set -q DSH_NODE_VERSION; and test -x "$HOME/.local/share/nvm/v$DSH_NODE_VERSION/bin/node"
+            printf '%s\n' "$HOME/.local/share/nvm/v$DSH_NODE_VERSION/bin/node"
+            return 0
+        end
+        set -l nvm_root "$HOME/.local/share/nvm"
+        if test -d "$nvm_root"
+            # `ls` + `string match`, not a `v*` glob: fish aborts an unmatched
+            # glob with a "No matches for wildcard" error, which would leak to
+            # the terminal on every host without version-manager installs.
+            # Newest wins via the fish-native comparator: BSD/macOS `sort` has
+            # no `-V`, and no portable Node is guaranteed before this branch
+            # resolves one.
+            set -l newest_version ""
+            set -l newest_bin ""
+            for version_dir in (ls -1 "$nvm_root" 2>/dev/null | string match 'v*')
+                set -l candidate "$nvm_root/$version_dir/bin/node"
+                if test -x "$candidate"
+                    if test -z "$newest_version"; or __ds_version_newer "$version_dir" "$newest_version"
+                        set newest_version "$version_dir"
+                        set newest_bin "$candidate"
+                    end
+                end
+            end
+            if test -n "$newest_bin"
+                printf '%s\n' "$newest_bin"
+                return 0
+            end
+        end
+        return 1
+    end
+
+    # Whether nvm version directory $argv[1] is strictly newer than $argv[2],
+    # compared numerically component by component (non-numeric suffixes are
+    # stripped). Portable by construction: no `sort -V`, no locale, no Node.
+    function __ds_version_newer -a a b
+        set -l a_parts (string replace -r '^v' '' -- "$a" | string split .)
+        set -l b_parts (string replace -r '^v' '' -- "$b" | string split .)
+        set -l width (count $a_parts)
+        if test (count $b_parts) -gt $width
+            set width (count $b_parts)
+        end
+        for i in (seq $width)
+            set -l av 0
+            set -l bv 0
+            if test $i -le (count $a_parts)
+                set av (string replace -r '[^0-9].*$' '' -- $a_parts[$i])
+            end
+            if test $i -le (count $b_parts)
+                set bv (string replace -r '[^0-9].*$' '' -- $b_parts[$i])
+            end
+            test -n "$av"; or set av 0
+            test -n "$bv"; or set bv 0
+            if test "$av" -gt "$bv"
+                return 0
+            else if test "$av" -lt "$bv"
+                return 1
+            end
+        end
+        return 1
+    end
+
+    # Run one JS CLI with the resolved Node: $argv[1] is the script path or a
+    # Node flag carrying its own program (`-e`), the rest are its arguments.
+    # $HOME/.local/bin, PATH resolution, and the exit status match a direct
+    # `node <script>` call; only the binary resolution differs.
+    function __ds_run_node_cli
+        set -l script "$argv[1]"
+        set -l node_bin (__ds_resolve_node)
+        if test -z "$node_bin"
+            echo "✖ No Node.js found (need >= 22.19); install it or add it to PATH"
+            return 1
+        end
+        command $node_bin "$script" $argv[2..-1]
     end
 
     # ── Subcommand Dispatch ──────────────────────────────────────────────────
@@ -117,12 +274,16 @@ function ds --description "Enpoi Harness (DeepSeek Harness) CLI & Service Contro
 
         case "web"
             echo "Opening Enpoi Harness Web UI..."
+            set -l open_url "$g_local_url"
+            if test -n "$g_tailnet_url"
+                set open_url "$g_tailnet_url"
+            end
             if command -v xdg-open >/dev/null 2>&1
-                xdg-open "$g_tailnet_url" 2>/dev/null; or xdg-open "$g_local_url" 2>/dev/null
+                xdg-open "$open_url" 2>/dev/null; or xdg-open "$g_local_url" 2>/dev/null
             else if command -v open >/dev/null 2>&1
-                open "$g_tailnet_url" 2>/dev/null; or open "$g_local_url" 2>/dev/null
+                open "$open_url" 2>/dev/null; or open "$g_local_url" 2>/dev/null
             else
-                echo "Open in browser: $g_tailnet_url"
+                echo "Open in browser: $open_url"
             end
 
         case "urls"
@@ -130,18 +291,61 @@ function ds --description "Enpoi Harness (DeepSeek Harness) CLI & Service Contro
             echo " Enpoi Harness (DSH) Endpoints"
             echo "═══════════════════════════════════════════════════════════════"
             echo "  Local Web UI:    $g_local_url"
-            echo "  Tailscale HTTPS: $g_tailnet_url"
-            echo "  Tailscale IP:    http://100.122.163.25:3080"
+            if test -n "$g_tailnet_url"
+                echo "  Tailscale HTTPS: $g_tailnet_url"
+            end
+            if test -n "$g_tailnet_ip"
+                echo "  Tailscale IP:    http://$g_tailnet_ip:3080"
+            end
+            if test -z "$g_tailnet_url" -a -z "$g_tailnet_ip"
+                echo "  Tailscale:       not detected (install tailscale or set DSH_TAILNET_URL)"
+            end
             echo "  Config Root:     $g_dsh_home"
             echo "═══════════════════════════════════════════════════════════════"
 
         case "serve"
-            echo "Configuring Tailscale HTTPS serve on port 8443..."
-            tailscale serve --https=8443 http://127.0.0.1:3080
+            if not command -v tailscale >/dev/null 2>&1
+                echo "✖ tailscale CLI not found; install Tailscale and run 'tailscale up' first."
+                return 1
+            end
+            # The served origin is the node's MagicDNS name, not a
+            # DSH_TAILNET_URL override (which may name a reverse proxy).
+            set -l fqdn ""
+            set -l ts_dns (string match -r '"DNSName"\s*:\s*"([^"]+)"' (tailscale status --json 2>/dev/null))
+            if test (count $ts_dns) -ge 2
+                set fqdn (string replace -r '\.$' '' -- $ts_dns[2])
+            end
+            echo "Claiming Tailscale HTTPS port $g_tailnet_port (owned by the harness)..."
+            # Release any stale or foreign mapping first: without `off`, a port
+            # another process grabbed makes `--bg` fail instead of re-taking it.
+            tailscale serve --https=$g_tailnet_port off >/dev/null 2>&1
+            if not tailscale serve --bg --https=$g_tailnet_port http://127.0.0.1:3080
+                echo "✖ Tailscale serve failed; port $g_tailnet_port was not claimed. Check 'tailscale status' and that HTTPS is enabled for the tailnet."
+                return 1
+            end
+            set -l shown $fqdn
+            if test -z "$shown"
+                set shown "<device>.<tailnet>.ts.net"
+            end
+            echo "✔ Claimed https://$shown:$g_tailnet_port"
+            __ds_tailnet_trust_check "$fqdn" "$g_tailnet_port"
 
         case "serve-off"
-            echo "Resetting Tailscale serve..."
-            tailscale serve --reset
+            if not command -v tailscale >/dev/null 2>&1
+                echo "✖ tailscale CLI not found; nothing to release."
+                return 1
+            end
+            echo "Releasing Tailscale HTTPS port $g_tailnet_port..."
+            # `off` is scoped to the harness port, so other serve mappings
+            # survive; it reports an error when nothing was mapped.
+            tailscale serve --https=$g_tailnet_port off >/dev/null 2>&1
+            if tailscale serve status 2>/dev/null | grep -qE ":$g_tailnet_port([^0-9]|\$)"
+                echo "✖ Tailscale still serves port $g_tailnet_port; run 'tailscale serve status' to inspect."
+                return 1
+            end
+            echo "✔ Port $g_tailnet_port is no longer served."
+            echo "  The web unit's --trusted-host <fqdn>:$g_tailnet_port entry stays; it is harmless while no tailnet origin serves that port."
+            echo "  dsh-tailnet.service re-claims the port on its next start (systemctl --user restart dsh-tailnet)."
 
         case "doctor"
             # Full diagnostic report lives in the standalone Node script, shared
@@ -158,12 +362,9 @@ function ds --description "Enpoi Harness (DeepSeek Harness) CLI & Service Contro
                 return 1
             end
 
-            set -l node_bin ""
-            if test -x "$HOME/.local/share/nvm/v22.22.2/bin/node"
-                set node_bin "$HOME/.local/share/nvm/v22.22.2/bin/node"
-            else
-                set node_bin (command -v node 2>/dev/null)
-            end
+            # The shared resolver: PATH → runtime/current → DSH_NODE_VERSION →
+            # newest nvm.
+            set -l node_bin (__ds_resolve_node)
             if test -z "$node_bin"
                 echo "✖ No Node.js found (need >= 22.19); install it or add it to PATH"
                 return 1
@@ -221,13 +422,17 @@ function ds --description "Enpoi Harness (DeepSeek Harness) CLI & Service Contro
             echo " Available Agent Presets"
             echo "═══════════════════════════════════════════════════════════════"
             set -l res (__ds_rpc "agentPreset.list")
-            echo "$res" | python3 -c "
-import json,sys
-d = json.load(sys.stdin)
-for p in d.get('result',{}).get('value',{}).get('presets',[]):
-    trust = p.get('trust','')
-    print(f\"  • \033[1;36m{p.get('id','').ljust(16)}\033[0m {p.get('name','')} [{trust}]\")
-" 2>/dev/null
+            echo "$res" | __ds_run_node_cli -e '
+const chunks = []
+process.stdin.on("data", c => chunks.push(c))
+process.stdin.on("end", () => {
+  let d = {}
+  try { d = JSON.parse(chunks.join("")) } catch {}
+  for (const p of d?.result?.value?.presets ?? []) {
+    console.log(`  • \x1b[1;36m${String(p.id ?? "").padEnd(16)}\x1b[0m ${p.name ?? ""} [${p.trust ?? ""}]`)
+  }
+})
+' 2>/dev/null
             echo "═══════════════════════════════════════════════════════════════"
 
         case "pool"
@@ -239,29 +444,26 @@ for p in d.get('result',{}).get('value',{}).get('presets',[]):
             echo " Provider Pool Status: $provider"
             echo "═══════════════════════════════════════════════════════════════"
             set -l res (__ds_rpc "llm.poolStatus" "{\"settingsNs\":\"llm-pi-ai\",\"provider\":\"$provider\"}")
-            echo "$res" | python3 -c "
-import json,sys,time
-d = json.load(sys.stdin)
-idents = d.get('result',{}).get('value',{}).get('identities',[])
-now = int(time.time()*1000)
-if not idents:
-    print('  No pool identities configured for this provider.')
-for i in idents:
-    id_name = i.get('id','')
-    priority = f\"P{i.get('priority',1)}\"
-    enabled = 'enabled' if i.get('enabled',True) else 'disabled'
-    cd = i.get('cooldownUntil',0)
-    rem = max(0, cd - now)
-    status = '🟢 Ready'
-    if not i.get('enabled',True):
-        status = '⚪ Disabled'
-    elif rem > 0:
-        mins = math = rem // 60000
-        status = f'🟡 Cooling ({mins}m left)'
-    elif i.get('lastStatus',0) in (401, 403):
-        status = '🔴 Auth Error'
-    print(f\"  • {priority.ljust(4)} \033[1;36m{id_name.ljust(18)}\033[0m {status.ljust(22)} {i.get('credentialRef','')}\")
-" 2>/dev/null
+            echo "$res" | __ds_run_node_cli -e '
+const chunks = []
+process.stdin.on("data", c => chunks.push(c))
+process.stdin.on("end", () => {
+  let d = {}
+  try { d = JSON.parse(chunks.join("")) } catch {}
+  const idents = d?.result?.value?.identities ?? []
+  const now = Date.now()
+  if (idents.length === 0) console.log("  No pool identities configured for this provider.")
+  for (const i of idents) {
+    const rem = Math.max(0, (i.cooldownUntil ?? 0) - now)
+    const enabled = i.enabled ?? true
+    let status = "🟢 Ready"
+    if (!enabled) status = "⚪ Disabled"
+    else if (rem > 0) status = `🟡 Cooling (${Math.floor(rem / 60000)}m left)`
+    else if ([401, 403].includes(i.lastStatus ?? 0)) status = "🔴 Auth Error"
+    console.log(`  • ${`P${i.priority ?? 1}`.padEnd(4)} \x1b[1;36m${String(i.id ?? "").padEnd(18)}\x1b[0m ${status.padEnd(22)} ${i.credentialRef ?? ""}`)
+  }
+})
+' 2>/dev/null
             echo "═══════════════════════════════════════════════════════════════"
 
         case "reset-cooldown"
@@ -289,7 +491,7 @@ for i in idents:
                 git -C "$g_dotfiles" pull --ff-only 2>/dev/null; or true
             end
 
-            set -l host (hostname -s 2>/dev/null; or hostname)
+            set -l host (__ds_short_host)
             set -l sync_local "$HOME/.dsh/sync-local.yaml"
             if not test -f "$sync_local"
                 set sync_local /dev/null
@@ -308,8 +510,8 @@ for i in idents:
 
             # 0. Settings: strip device sections → baseline, extract device patch
             if test -f "$HOME/.local/bin/dsh-sync-merge.mjs"
-                node "$HOME/.local/bin/dsh-sync-merge.mjs" strip "$HOME/.dsh/settings.yaml" "$g_dotfiles/settings.yaml" "$sync_local" "$g_dotfiles/settings.yaml"
-                node "$HOME/.local/bin/dsh-sync-merge.mjs" extract "$HOME/.dsh/settings.yaml" "$g_dotfiles/settings.yaml" "$sync_local" "$g_dotfiles/device-patches/$host.yaml"
+                __ds_run_node_cli "$HOME/.local/bin/dsh-sync-merge.mjs" strip "$HOME/.dsh/settings.yaml" "$g_dotfiles/settings.yaml" "$sync_local" "$g_dotfiles/settings.yaml"
+                __ds_run_node_cli "$HOME/.local/bin/dsh-sync-merge.mjs" extract "$HOME/.dsh/settings.yaml" "$g_dotfiles/settings.yaml" "$sync_local" "$g_dotfiles/device-patches/$host.yaml"
                 echo "  ✔ Settings synced (device sections → device-patches/$host.yaml)"
             else
                 echo "  ⚠ dsh-sync-merge.mjs not found — settings.yaml NOT synced"
@@ -324,7 +526,7 @@ for i in idents:
             # 2. Agent Presets (device-specific ones → device patch)
             set -l device_presets ""
             if test -f "$HOME/.local/bin/dsh-sync-merge.mjs" -a -f "$HOME/.dsh/sync-local.yaml"
-                set device_presets (node "$HOME/.local/bin/dsh-sync-merge.mjs" device-presets "$HOME/.dsh/sync-local.yaml" 2>/dev/null)
+                set device_presets (__ds_run_node_cli "$HOME/.local/bin/dsh-sync-merge.mjs" device-presets "$HOME/.dsh/sync-local.yaml" 2>/dev/null)
             end
             if test -d "$g_dsh_home/.agent-presets"
                 for preset_dir in "$g_dsh_home/.agent-presets"/*/
@@ -447,8 +649,13 @@ case "pull"
                 cp "$g_dotfiles/scripts/dsh-skin-guard.mjs" "$HOME/.local/bin/dsh-skin-guard.mjs"
                 chmod +x "$HOME/.local/bin/dsh-skin-guard.mjs"
                 for unit in dsh-skin-guard.service dsh-skin-guard.path
-                    if test -f "$g_dotfiles/systemd/$unit"
-                        cp "$g_dotfiles/systemd/$unit" "$HOME/.config/systemd/user/$unit"
+                    set -l unit_src "$g_dotfiles/systemd/$unit"
+                    if test -f "$unit_src"
+                        if grep -qE '/home/[A-Za-z0-9._-]+' "$unit_src"; and not grep -qE "/home/$(whoami)/" "$unit_src"
+                            echo "  ⚠ systemd/$unit references another user's home — skipped (device-specific template)"
+                            continue
+                        end
+                        cp "$unit_src" "$HOME/.config/systemd/user/$unit"
                     end
                 end
                 systemctl --user daemon-reload 2>/dev/null
@@ -541,7 +748,7 @@ case "pull"
             end
 
             # Settings (merged: baseline + device patch + sync-local)
-            set -l host (hostname -s 2>/dev/null; or hostname)
+            set -l host (__ds_short_host)
             set -l patch_file "$g_dotfiles/device-patches/$host.yaml"
             if not test -f "$patch_file"
                 set patch_file /dev/null
@@ -551,7 +758,7 @@ case "pull"
                 set sync_local /dev/null
             end
             if test -f "$HOME/.local/bin/dsh-sync-merge.mjs" -a -f "$g_dotfiles/settings.yaml"
-                node "$HOME/.local/bin/dsh-sync-merge.mjs" merge "$g_dotfiles/settings.yaml" "$patch_file" "$sync_local" "$HOME/.dsh/settings.yaml"
+                __ds_run_node_cli "$HOME/.local/bin/dsh-sync-merge.mjs" merge "$g_dotfiles/settings.yaml" "$patch_file" "$sync_local" "$HOME/.dsh/settings.yaml"
                 echo "  ✔ Settings merged (baseline + device-patches/$host.yaml + sync-local)"
             else
                 echo "  ⚠ Merge script or baseline missing — settings.yaml NOT applied"
@@ -626,10 +833,20 @@ case "pull"
             __ds_apply_file "fish/ds.fish" ~/.config/fish/functions/ds.fish
             __ds_apply_file "fish/completions/ds.fish" ~/.config/fish/completions/ds.fish
 
-            # Systemd units (Linux only)
+            # Systemd units (Linux only). A unit that hardcodes another
+            # operator's home is a device template from someone else's
+            # machine: skip it instead of installing a broken service.
             if test $g_is_linux -eq 1
-                __ds_apply_file "systemd/dsh-web.service" ~/.config/systemd/user/dsh-web.service
-                __ds_apply_file "systemd/dsh-tailnet.service" ~/.config/systemd/user/dsh-tailnet.service
+                for unit in dsh-web.service dsh-tailnet.service
+                    set -l unit_src "$g_dotfiles/systemd/$unit"
+                    if test -f "$unit_src"
+                        if grep -qE '/home/[A-Za-z0-9._-]+' "$unit_src"; and not grep -qE "/home/$(whoami)/" "$unit_src"
+                            echo "  ⚠ systemd/$unit references another user's home — skipped (device-specific template)"
+                            continue
+                        end
+                        __ds_apply_file "systemd/$unit" ~/.config/systemd/user/$unit
+                    end
+                end
                 systemctl --user daemon-reload
                 echo "  ✔ Systemd units updated and daemon reloaded"
             end
@@ -664,19 +881,16 @@ case "pull"
             end
 
         case "update"
-            echo "=== Updating Enpoi Harness from source ==="
-            if test -d "$g_dsh_repo"
-                echo "  Pulling latest changes..."
-                git -C "$g_dsh_repo" pull enpoi local/serverlocal
-                echo "  Building libraries & web assets..."
-                pnpm --dir "$g_dsh_repo" run build:lib
-                pnpm --dir "$g_dsh_repo" run build:web
-                echo "  Restarting service..."
-                systemctl --user restart dsh-web.service
-                sleep 2
-                __ds_health_probe; and echo "✔ Update complete and service active!"
+            # Delegate to the built-in updater: it verifies the release,
+            # refreshes the profile additively, switches versions, and rolls
+            # back on failure. `ds pull`/`ds sync` remain for dotfiles.
+            # No shell `exec`: this function runs in the operator's interactive
+            # shell, and exec would replace that shell process.
+            echo "=== Updating Enpoi Harness (built-in updater) ==="
+            if test -x "$g_dsh_bin"
+                $g_dsh_bin update $subargs
             else
-                echo "Error: repository not found at $g_dsh_repo"
+                echo "Error: dsh CLI binary not found at $g_dsh_bin"
             end
 
         case "help" or "--help" or "-h"
@@ -691,8 +905,8 @@ case "pull"
             echo "  ds status           Show systemd service status"
             echo "  ds web              Open web UI in default browser"
             echo "  ds urls             Show local & Tailscale endpoints"
-            echo "  ds serve            Enable Tailscale HTTPS serve (:8443)"
-            echo "  ds serve-off        Reset Tailscale serve"
+            echo "  ds serve            Claim the harness Tailscale HTTPS port (DSH_TAILNET_PORT, default 8443)"
+            echo "  ds serve-off        Release the harness Tailscale HTTPS port"
             echo ""
             echo "Diagnostics & Health:"
             echo "  ds doctor           Comprehensive system diagnostic"
@@ -703,11 +917,14 @@ case "pull"
             echo "  ds presets          List available agent presets"
             echo "  ds pool [provider]  Show live multi-key pool status"
             echo "  ds reset-cooldown   Reset rate-limit cooldown for a key"
-            echo "  ds update           Rebuild & update harness from source"
+            echo "  ds update           Update the harness through the built-in updater (dsh update)"
             echo "  ds backfill         Reindex derived per-session projection caches (context insights)"
             echo "                      status | run [--keys k1,k2] [--limit N] [--plugin-fallback]"
             echo "  ds repair           Verify the install and fix the safe breaks (--check reports only)"
             echo "  ds uninstall        Remove the install (default keeps \$HOME/.dsh; --purge removes all)"
+            echo ""
+            echo "Device-to-Device Peer (caller side):"
+            echo "  ds peer [args]      Caller-side peer CLI (status/list/models/switch/ask/asks/answer/follow/cancel)"
             echo ""
             echo "Cross-Device Sync:"
             echo "  ds sync             Push global configs (settings/presets/skills/packages/patches) to dotfiles repo"
@@ -738,7 +955,7 @@ case "pull"
         case "keeper"
             # Context Keeper activity (last prose, claimed facts, raw output)
             if test -x "$HOME/.local/bin/dsh-keeper.mjs"
-                node "$HOME/.local/bin/dsh-keeper.mjs" $argv[2..-1]
+                __ds_run_node_cli "$HOME/.local/bin/dsh-keeper.mjs" $argv[2..-1]
             else
                 echo "Error: dsh-keeper.mjs not found"
             end
@@ -746,7 +963,7 @@ case "pull"
         case "brief"
             # View active/newest session Living Brief
             if test -x "$HOME/.local/bin/dsh-brief.mjs"
-                node "$HOME/.local/bin/dsh-brief.mjs" $argv[2..-1]
+                __ds_run_node_cli "$HOME/.local/bin/dsh-brief.mjs" $argv[2..-1]
             else
                 echo "Error: dsh-brief.mjs not found"
             end
@@ -756,7 +973,7 @@ case "pull"
             set -l sub $argv[2]
             set -l rest $argv[3..-1]
             if test -x "$HOME/.local/bin/dsh-memory.mjs"
-                node "$HOME/.local/bin/dsh-memory.mjs" $sub $rest
+                __ds_run_node_cli "$HOME/.local/bin/dsh-memory.mjs" $sub $rest
             else
                 echo "Error: dsh-memory.mjs not found"
             end
@@ -764,12 +981,34 @@ case "pull"
         case "backfill"
             # Projection-cache reindex CLI (status/run) — context insights data layer
             if test -x "$HOME/.local/bin/dsh-projections-backfill.mjs"
-                node "$HOME/.local/bin/dsh-projections-backfill.mjs" $argv[2..-1]
+                __ds_run_node_cli "$HOME/.local/bin/dsh-projections-backfill.mjs" $argv[2..-1]
             else if test -f "$g_dsh_home/profiles/web/scripts/dsh-projections-backfill.mjs"
-                node "$g_dsh_home/profiles/web/scripts/dsh-projections-backfill.mjs" $argv[2..-1]
+                __ds_run_node_cli "$g_dsh_home/profiles/web/scripts/dsh-projections-backfill.mjs" $argv[2..-1]
             else
                 echo "Error: dsh-projections-backfill.mjs not found"
             end
+
+        case "peer"
+            # Caller-side peer CLI (device-to-device): the installer seeds
+            # `dsh-peer` beside the dsh shim. Prefer PATH, then the shim's
+            # directory, then the default bin dir; pass every argument through.
+            set -l bin_dir (dirname "$g_dsh_bin")
+            set -l peer_bin ""
+            if command -v dsh-peer >/dev/null 2>&1
+                set peer_bin (command -v dsh-peer)
+            else
+                for candidate in "$bin_dir/dsh-peer" "$HOME/.local/bin/dsh-peer"
+                    if test -x "$candidate"
+                        set peer_bin "$candidate"
+                        break
+                    end
+                end
+            end
+            if test -z "$peer_bin"
+                echo "✖ dsh-peer not found (checked PATH, $bin_dir, and $HOME/.local/bin); re-run the installer to seed it"
+                return 1
+            end
+            command $peer_bin $subargs
 
         case "*"
             # Direct passthrough to dsh CLI binary

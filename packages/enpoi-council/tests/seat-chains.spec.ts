@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest'
-import { deliverSubagentPrompt } from '@deepseek-ai/dsh-subagent/internal'
 
 import { runCouncil } from '../src/core/engine.ts'
 import { ROUNDTABLE_SPEC } from '../src/profiles/roundtable.ts'
@@ -74,6 +73,7 @@ const FULL_SCRIPT = [
 ]
 
 interface SpawnRecord {
+  childId: string
   label: string
   persona?: string
   provider?: string
@@ -92,6 +92,7 @@ function makeCtx(script: string[], opts: {
   const childLabel = new Map<string, string>()
   const failedSpawns = new Set<string>()
   const spawns: SpawnRecord[] = []
+  const lifecycle: string[] = []
 
   const nextText = (): string => {
     const t = script[readSeq] ?? 'generic scripted turn'
@@ -127,29 +128,36 @@ function makeCtx(script: string[], opts: {
           }),
         }
       }
-      if (ns === 'sessions') return { get: () => ({ append: vi.fn() }), delete: async () => undefined }
       return undefined
     },
     tools: { get: () => undefined },
     agents: { get: () => undefined },
     subagents: {
-      startContinuable: async (spec: {
+      startActivation: async (spec: {
         label: string
-        request?: { prompt?: Array<{ text?: string }>; persona?: string; agentOptions?: { provider?: string; model?: string; chain?: string } }
+        delivery?: string
+        prompt?: Array<{ text?: string }>
+        persona?: string
+        agentOptions?: { provider?: string; model?: string; chain?: string }
       }) => {
         spawnSeq += 1
         const childId = `child-${String(spawnSeq).padStart(4, '0')}-aaaa-bbbb-cccc-dddddddddddd`
         childLabel.set(childId, spec.label)
+        lifecycle.push(`spawn ${childId}`)
         spawns.push({
+          childId,
           label: spec.label,
-          persona: spec.request?.persona,
-          provider: spec.request?.agentOptions?.provider,
-          model: spec.request?.agentOptions?.model,
-          chain: spec.request?.agentOptions?.chain,
+          persona: spec.persona,
+          provider: spec.agentOptions?.provider,
+          model: spec.agentOptions?.model,
+          chain: spec.agentOptions?.chain,
         })
-        return { childId }
+        return { childId, name: spec.label, dispose: async () => undefined, result: Promise.resolve({}) }
       },
-      [deliverSubagentPrompt]: async () => undefined,
+      sendMessage: async () => undefined,
+      drainContinuableChildren: async (_parent: object, childIds: string[]) => {
+        for (const childId of childIds) lifecycle.push(`release ${childId}`)
+      },
     },
     logger: { warn: vi.fn(), info: vi.fn() },
   }
@@ -161,12 +169,12 @@ function makeCtx(script: string[], opts: {
     },
     options: { provider: 'p', model: 'm' },
   }
-  return { ctx, parent, spawns }
+  return { ctx, parent, spawns, lifecycle }
 }
 
 describe('council seat chain link advance', () => {
   it('spawns a chained seat on link 1 and advances to link 2 when its turn errors', async () => {
-    const { ctx, parent, spawns } = makeCtx(FULL_SCRIPT, {
+    const { ctx, parent, spawns, lifecycle } = makeCtx(FULL_SCRIPT, {
       personas: { skeptic: { chain: 'stable' } },
       failFirstSpawnFor: 'table seat: skeptic',
     })
@@ -187,6 +195,11 @@ describe('council seat chain link advance', () => {
     // the advanced link carries it too (its own named link is in the chain).
     expect(skepticSpawns[0]).toMatchObject({ provider: 'p1', model: 'm1', chain: 'stable' })
     expect(skepticSpawns[1]).toMatchObject({ provider: 'p2', model: 'm2', chain: 'stable' })
+    const rotation = lifecycle.filter(entry => skepticSpawns.some(spawn => entry.endsWith(spawn.childId)))
+    expect(rotation).toEqual([
+      `spawn ${skepticSpawns[0]!.childId}`, `release ${skepticSpawns[0]!.childId}`,
+      `spawn ${skepticSpawns[1]!.childId}`, `release ${skepticSpawns[1]!.childId}`,
+    ])
     // The seat's chain never leaks onto other seats (no chain assignment).
     const otherSeats = spawns.filter(s => s.label.includes('seat:') && !s.label.includes('seat: skeptic'))
     expect(otherSeats.every(s => s.provider === undefined)).toBe(true)
@@ -251,9 +264,9 @@ describe('council persona chain resolution + explicit link spawn', () => {
     const ctx = {
       get: (ns: string) => ns === 'settings' ? { get: () => ({ personas: {} }) } : undefined,
       subagents: {
-        startContinuable: async (spec: { request?: { agentOptions?: { provider?: string; model?: string; chain?: string } } }) => {
-          captured.push(spec.request?.agentOptions ?? {})
-          return { childId: 'child-0001-aaaa-bbbb-cccc-dddddddddddd' }
+        startActivation: async (spec: { agentOptions?: { provider?: string; model?: string; chain?: string } }) => {
+          captured.push(spec.agentOptions ?? {})
+          return { childId: 'child-0001-aaaa-bbbb-cccc-dddddddddddd', name: 'seat', dispose: async () => undefined, result: Promise.resolve({}) }
         },
       },
     }

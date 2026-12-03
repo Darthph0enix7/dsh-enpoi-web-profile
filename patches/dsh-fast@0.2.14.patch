@@ -55,7 +55,7 @@ index 24ac22b5fe4bd2f1b2eef33ce619fbe6458f1037..8395eac9a6b14afa1d6cdbe340dcf1e8
 --- a/src/collector.ts
 +++ b/src/collector.ts
 @@ -101,11 +101,19 @@ function legacySystemText(header: EpochHeader | undefined): string | undefined {
- 
+
  /** Flatten a tool result's model-facing text blocks to one string. */
  export function flattenToolResultText(message: ToolResultMessage): string {
 -  const block = message.content[0]

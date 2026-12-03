@@ -7,28 +7,38 @@
  *   - I12 route pinning via personas at spawn
  *   - unconditional deny list (unknown names are no-ops)
  *
- * Evidence fencing (doc 54 §6): DEBATER fibers deny all retrieval tools —
- * their only ingress to facts is the NEED_EVIDENCE text protocol serviced by
- * the broker. BROKER children (explorer/librarian role) keep the research
- * surface and deny everything else.
+ * Evidence fencing (doc 54 §6, corrected Wave 9): the deliberation tier keeps
+ * the READ-ONLY research surface (read/glob/grep/read_image plus web_search/
+ * web_fetch and the custom research pair) so a seat can ground its own claims.
+ * Mutation, shell, fleet control-plane, MCP, tool-group and card surfaces stay
+ * denied. The broker remains available for a typed, cited NEED_EVIDENCE answer;
+ * a council that must deliberate broker-only can still opt into the full
+ * retrieval fence via `councilDenyList(..., { retrieval: false })`.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, Session, SessionId } from '@deepseek-ai/dsh-agent'
-import { queueHostSubagentPrompt } from '@deepseek-ai/dsh-subagent/internal'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { getBriefService } from 'dsh-enpoi-context-keeper'
-import { readOrchestrationDocument, type SettingsDocumentReader } from 'dsh-enpoi-contracts'
+import { configuredRoleToolDenies, readOrchestrationDocument, type SettingsDocumentReader } from 'dsh-enpoi-contracts'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
 
 const LOG_FILE = path.join(os.homedir(), '.dsh', 'logs', 'enpoi-council.log')
-export function councilDiag(msg: string) {
+/**
+ * Append to the council diagnostic log without affecting the run.
+ * @param msg - the diagnostic line to append.
+ * @returns whether the file write succeeded.
+ */
+export function councilDiag(msg: string): boolean {
   try {
     fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true })
     fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`)
-  } catch {}
+    return true
+  } catch (error) {
+    return false
+  }
 }
 
 /** Bounded wait for the demand-driven Living Brief before council start. */
@@ -88,10 +98,18 @@ export function estimateTokens(text: string): number {
 
 // Base deny list for EVERY council fiber (anti-leak). Passed UNCONDITIONALLY —
 // the fork's tools.restrict() skips unknown deny names safely.
-// NOTE: `run_code` is deliberately absent — the PTC transport is reserved and
-// naming it in a filter throws (doc 52).
+// NOTE: `run_code` is deliberately absent from this base list because core
+// `tools.restrict()` rejects it in `allow` but accepts it in `deny`; a role's
+// explicit `run_code: deny` is merged into the child filter at spawn. This is
+// NOT a claim that PTC is non-functional or tool-fenced: a seat holding
+// run_code can run a program with direct filesystem/process effects, bounded
+// only by its OS sandbox.
 export const COUNCIL_DENIED_TOOLS = [
-  'send_message',
+  // Control-plane of the parent fleet never belongs to a deliberating seat.
+  // Upstream's one-row `tool-subagent-control` registers all four names, so
+  // naming only `send_message` (the fork's pre-merge denial) let `list_agents`
+  // and `interrupt_agent` leak into every council catalog after the merge.
+  'send_message', 'wait_agent', 'interrupt_agent', 'list_agents',
   'oracle_review', 'dispatch_task', 'subagent', 'subagent_fork', 'subagent_codex',
   'subagent_claude_code', 'edit', 'write', 'str_replace_editor',
   'plan_mode', 'goal', 'roundtable', 'chorus',
@@ -117,21 +135,47 @@ export const COUNCIL_DENIED_TOOLS = [
   // advertise pass turns reviewer-aware; a council seat's protocol is
   // deliberation, not workspace test execution.
   'plugin_manager',
-  'cordis_inspect_list',
-  'cordis_inspect_query',
+  'cordis_inspect',
   'review_run',
+  // Root-session-only instrumentation and Team board controls: a council seat
+  // deliberates on the shared board/prompt, never on the operator's diagnostics
+  // card or another session's Team tasks.
+  'fast_report',
+  'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update',
+  // Session/global tooling and review cards are root-session surfaces: a
+  // council seat must not re-shape its own catalog (the tool_groups meta-tool
+  // would let it attach peer/debug) or emit conversation cards.
+  'tool_groups', 'present',
+  // External MCP capabilities are not part of the deliberation protocol.
+  'mcp', 'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
 ]
 
-// Evidence fencing: deliberation seats additionally lose ALL retrieval tools.
-// Their only ingress to facts is the NEED_EVIDENCE protocol (doc 54 §6,
-// Oracle amendment #2 — no DECLARED_READ loophole).
-export const RETRIEVAL_TOOLS = ['read', 'glob', 'grep', 'read_image', 'web_search'] as const
+/**
+ * The web half of the retrieval surface. Wave 9 correction: D42 folded
+ * `web_fetch` and the fork's research pair into the seat fence as "retrieval
+ * holes", but deliberation MUST be able to research. The read-only web tools
+ * are restored to every council seat/referee/chair; the harness policy is
+ * "read-only + web_search (+ memory_search + todo)".
+ */
+export const WEB_RESEARCH_TOOLS = [
+  'web_search', 'web_fetch', 'custom_research-fetch', 'custom_research-verify',
+] as const
+
+/**
+ * The full retrieval surface. The broker child keeps all of it; it is also the
+ * set a `{ retrieval: false }` council fence removes from the deliberation
+ * tier. Upstream additions to retrieval belong here so the optional fence and
+ * the broker stay in agreement.
+ */
+export const RETRIEVAL_TOOLS = [
+  'read', 'glob', 'grep', 'read_image', ...WEB_RESEARCH_TOOLS,
+] as const
 
 /**
  * Tools every council fiber keeps regardless of fencing tier: the pinned
  * whiteboard. Seats are fenced off retrieval and mutation, but the board is
  * shared deliberation context — one seat records a finding the others read —
- * so it is subtracted from every deny composition (debaters, referee, broker,
+ * so it is subtracted from every deny composition (seats, referee, broker,
  * registered-council denies) and survives the seat hand-off.
  */
 export const COUNCIL_KEPT_TOOLS = [
@@ -140,24 +184,35 @@ export const COUNCIL_KEPT_TOOLS = [
 
 const isKeptTool = (name: string): boolean => (COUNCIL_KEPT_TOOLS as readonly string[]).includes(name)
 
-// Deliberation tier (seats, referee, chair) additionally loses ALL retrieval
-// tools AND `bash`. The operator-observed failure (2026-09-27): a referee
-// emitted its JSON through a `cat <<JSON` bash heredoc — the fiber result
-// capture reads assistant text only, so the pass was silently lost — and a
-// chair spent ~3 minutes shelling around for a ledger that never existed.
-// Neither role has any legitimate shell need; their only fact ingress is the
-// NEED_EVIDENCE broker. The broker tier keeps the research surface.
-export const DEBATER_DENIED_TOOLS = [...COUNCIL_DENIED_TOOLS, ...RETRIEVAL_TOOLS, 'bash'].filter(name => !isKeptTool(name))
+// Deliberation tier (seats, referee, chair) keeps the READ-ONLY research
+// surface — filesystem reads and the web tools — but additionally loses
+// `bash`. The operator-observed failure (2026-09-27): a referee emitted its
+// JSON through a `cat <<JSON` bash heredoc — the fiber result capture reads
+// assistant text only, so the pass was silently lost — and a chair spent ~3
+// minutes shelling around for a ledger that never existed. Neither role has a
+// legitimate shell need; `read` + `web_search` cover grounding, and the
+// NEED_EVIDENCE broker stays available. A council that must not touch
+// retrieval at all opts into `councilDenyList(..., { retrieval: false })`.
+export const DEBATER_DENIED_TOOLS = [...COUNCIL_DENIED_TOOLS, 'bash'].filter(name => !isKeptTool(name))
 
 /**
  * The deny list for one fiber: the base list plus every REGISTERED council's
  * tool id (settings-registered councils included), so a seat can never invoke
  * another council — the static list can only name the built-ins.
  * @param registeredCouncilTools - council ids that expose a tool right now.
+ * @param options - `retrieval: false` restores the strict broker-only fence
+ *   (every retrieval tool denied); omitted/true keeps the read-only research
+ *   surface for the deliberation tier.
  * @returns the deny names passed to the subagent toolFilter.
  */
-export function councilDenyList(registeredCouncilTools: readonly string[]): string[] {
-  return [...new Set([...DEBATER_DENIED_TOOLS, ...registeredCouncilTools.filter(id => id !== 'roundtable' && id !== 'chorus')])]
+export function councilDenyList(
+  registeredCouncilTools: readonly string[],
+  options: { readonly retrieval?: boolean } = {},
+): string[] {
+  const base = options.retrieval === false
+    ? [...DEBATER_DENIED_TOOLS, ...RETRIEVAL_TOOLS]
+    : DEBATER_DENIED_TOOLS
+  return [...new Set([...base, ...registeredCouncilTools.filter(id => id !== 'roundtable' && id !== 'chorus')])]
     .filter(name => !isKeptTool(name))
 }
 
@@ -330,8 +385,7 @@ export function applyPersonaModel(ctx: Context, childId: string, persona: string
 export interface SeatFiber {
   seatId: string
   label: string
-  childId: string
-  isOffline: boolean
+  childId: SessionId
   totalTokens: number
 }
 
@@ -363,36 +417,50 @@ export async function startSeatFiber(
   signal: AbortSignal,
 ): Promise<SeatFiber> {
   const personaModel = opts.model ?? resolvePersonaModel(ctx, opts.seatId)
-  const started = await ctx.subagents.startContinuable({
+  // `opts.seatId` is the trusted spawn role id from the council spec (debater,
+  // referee, chair, broker, curator), not a descriptor label or the parent
+  // preset. Explicit operator role tool denies join the fiber's deny list.
+  const roleDenies = configuredRoleToolDenies(
+    readOrchestrationDocument(ctx.get('settings') as SettingsDocumentReader | undefined),
+    opts.seatId,
+  )
+  const denyTools = [...new Set([...opts.denyTools, ...roleDenies])]
+  // A caller-delivered activation: the seat's completion notice never reaches
+  // the council parent, and the council reads each seat's turn from its log.
+  const started = await ctx.subagents.startActivation({
     provider: 'spawn',
     label: opts.label,
     quiet: true,
-    request: {
-      prompt: [{ type: 'text', text: opts.initialPrompt }],
-      parent,
-      persona: opts.persona,
-      quiet: true,
-      toolFilter: opts.denyTools.length > 0 ? { deny: [...opts.denyTools] } : undefined,
-      ...(personaModel !== undefined ? {
-        agentOptions: {
-          provider: personaModel.provider,
-          model: personaModel.model,
-          ...(opts.chainId !== undefined ? { chain: opts.chainId } : {}),
-        },
-      } : {}),
-    },
+    delivery: 'caller',
+    prompt: [{ type: 'text', text: opts.initialPrompt }],
+    parent,
+    persona: opts.persona,
+    toolFilter: denyTools.length > 0 ? { deny: denyTools } : undefined,
+    ...(personaModel !== undefined ? {
+      agentOptions: {
+        provider: personaModel.provider,
+        model: personaModel.model,
+        ...(opts.chainId !== undefined ? { chain: opts.chainId } : {}),
+      },
+    } : {}),
     signal,
   })
-  if (!started.childId || started.childId === 'null' || !String(started.childId).includes('-')) {
-    throw new Error(`council seat spawn returned an invalid child id for ${opts.seatId}: ${String(started.childId)}`)
-  }
   // Model routing happens at spawn via agentOptions — no extra request/header
   // is appended (a second header duplicated the "System prompt" chip in the
   // trajectory and wrote a reason value the session validator rejects).
-  return { seatId: opts.seatId, label: opts.label, childId: started.childId, isOffline: false, totalTokens: 0 }
+  return { seatId: opts.seatId, label: opts.label, childId: started.childId, totalTokens: 0 }
 }
 
-/** Follow-up turn on an existing seat fiber; bounded so a stuck lock fails loud. */
+/**
+ * Follow up on a seat, cancelling unaccepted delivery before a timeout can retire the seat.
+ * @param ctx - context providing the subagent service.
+ * @param parent - exact live parent that owns the seat.
+ * @param fiber - seat receiving the follow-up.
+ * @param promptText - text delivered as the next seat turn's input.
+ * @param signal - cancellation of the enclosing council run.
+ * @param timeoutMs - maximum wait for inbox acceptance, in milliseconds.
+ * @returns after inbox acceptance; rejects when admission fails, is cancelled, or times out.
+ */
 export async function followupSeatFiber(
   ctx: Context,
   parent: Agent,
@@ -401,29 +469,30 @@ export async function followupSeatFiber(
   signal: AbortSignal,
   timeoutMs = 30_000,
 ): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new AbortController()
+  const deliverySignal = AbortSignal.any([signal, deadline.signal])
+  deliverySignal.throwIfAborted()
+  const { promise: cancelled, reject } = Promise.withResolvers<never>()
+  const onAbort = () => reject(deliverySignal.reason)
+  deliverySignal.addEventListener('abort', onAbort, { once: true })
+  const timer = setTimeout(() => {
+    deadline.abort(new Error(`council followup to ${fiber.seatId} (${fiber.childId}) timed out after ${timeoutMs}ms — child activation lock stuck`))
+  }, timeoutMs)
   try {
     await Promise.race([
-      queueHostSubagentPrompt(
-        ctx.subagents,
+      cancelled,
+      // Deliver the next seat prompt as the turn input: an idle seat wakes for
+      // its own turn, a running seat consumes it at the nearest step boundary.
+      ctx.subagents.sendMessage(
         parent,
-        fiber.childId as SessionId,
+        fiber.childId,
         [{ type: 'text', text: promptText }],
-        { kind: 'user' },
-        signal,
+        { signal: deliverySignal },
       ),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`council followup to ${fiber.seatId} (${fiber.childId}) timed out after ${timeoutMs}ms — child activation lock stuck`))
-        }, timeoutMs)
-        signal.addEventListener('abort', () => {
-          clearTimeout(timer)
-          reject(new Error('council followup aborted'))
-        }, { once: true })
-      }),
     ])
   } finally {
-    if (timer !== undefined) clearTimeout(timer)
+    clearTimeout(timer)
+    deliverySignal.removeEventListener('abort', onAbort)
   }
 }
 
@@ -596,17 +665,22 @@ export interface SeatTurn {
   error?: string
 }
 
-/** Dispose seat fibers (best-effort). */
-export async function disposeSeatFibers(ctx: Context, fibers: { childId: string }[]): Promise<void> {
-  for (const fiber of fibers) {
-    if (!fiber.childId) continue
-    try {
-      const sessionStore = ctx.get('sessions')
-      if (sessionStore !== undefined) {
-        await sessionStore.delete(fiber.childId as SessionId)
-      }
-    } catch {
-      /* best-effort disposal */
+/**
+ * Stop and release seat activations without deleting their session history.
+ * @param ctx - context providing the subagent service.
+ * @param parent - exact live parent that started these children.
+ * @param fibers - seats no longer owned by the council phase or run.
+ * @returns after release settles; failures are logged without replacing the run outcome.
+ */
+export async function disposeSeatFibers(ctx: Context, parent: Agent, fibers: readonly Pick<SeatFiber, 'childId'>[]): Promise<void> {
+  const childIds = fibers.map(fiber => fiber.childId)
+  if (childIds.length === 0) return
+  try {
+    await ctx.subagents.drainContinuableChildren(parent, childIds)
+  } catch (error) {
+    const message = `seat release failed for parent ${parent.session.id}, children ${childIds.join(', ')}: ${String(error)}`
+    if (!councilDiag(message)) {
+      try { ctx.logger.warn(message) } catch (logError) { /* A failing log exporter must not replace the run outcome. */ }
     }
   }
 }

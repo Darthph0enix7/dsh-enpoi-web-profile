@@ -10,15 +10,50 @@ import {
   localDecisionToPeerAnswer,
   normalizeQuestionSelections,
 } from '../src/asks.ts'
-import { contentText, recordAssistantText, recordRpcId, recordTerminal, recordTurn } from '../src/follow.ts'
+import { DEFAULT_SETTLE_QUIET_MS, contentText, isPeerSessionSettled, recordAssistantText, recordPromptRequestId, recordRpcId, recordTerminal, recordTurn } from '../src/follow.ts'
 
 const event = (type: string, data: unknown) => ({ seq: 1, time: 1, type, data })
+
+describe('isPeerSessionSettled', () => {
+  const terminal = { turn: 6, reason: 'completed' }
+
+  it('requires a terminal and a quiet state', () => {
+    expect(isPeerSessionSettled(undefined)).toBe(false)
+    expect(isPeerSessionSettled({})).toBe(false)
+    expect(isPeerSessionSettled({ terminal })).toBe(true)
+    expect(isPeerSessionSettled({ terminal, latch: 'unknown', activeDescendants: 0, pendingAskCount: 0 })).toBe(true)
+    expect(isPeerSessionSettled({ terminal, latch: 'idle', activeDescendants: 0, pendingAskCount: 0 })).toBe(true)
+  })
+
+  it('refuses while a turn, a child, an ask, or an inexact descendant count is live', () => {
+    expect(isPeerSessionSettled({ terminal, latch: 'running', activeDescendants: 0, pendingAskCount: 0 })).toBe(false)
+    expect(isPeerSessionSettled({ terminal, latch: 'idle', activeDescendants: 1, pendingAskCount: 0 })).toBe(false)
+    expect(isPeerSessionSettled({ terminal, latch: 'waiting_approval', activeDescendants: 0, pendingAskCount: 1 })).toBe(false)
+    expect(isPeerSessionSettled({ terminal, latch: 'idle', activeDescendants: 0, pendingAskCount: 0, descendantsExact: false })).toBe(false)
+  })
+
+  it('ships a positive quiet window', () => {
+    expect(DEFAULT_SETTLE_QUIET_MS).toBeGreaterThan(0)
+  })
+})
 
 describe('follow record readers', () => {
   it('reads the prompt rpcId from a user/message source', () => {
     expect(recordRpcId(event('user/message', { source: { kind: 'user', rpcId: 'peer-bridge-1' } }))).toBe('peer-bridge-1')
     expect(recordRpcId(event('user/message', { source: { kind: 'plugin', plugin: 'x' } }))).toBeUndefined()
     expect(recordRpcId(event('assistant/message', {}))).toBeUndefined()
+  })
+
+  it('strips the host prompt prefix so the caller\'s own requestId matches', () => {
+    // The host stores a peer prompt as `peer.prompt:"<alias>":<requestId>`.
+    expect(recordPromptRequestId(event('user/message', {
+      source: { kind: 'user', rpcId: 'peer.prompt:"peerbox":peer-bridge-abc123' },
+    }))).toBe('peer-bridge-abc123')
+    // A non-peer prompt keeps its verbatim id.
+    expect(recordPromptRequestId(event('user/message', { source: { kind: 'user', rpcId: 'human-id' } }))).toBe('human-id')
+    // A malformed prefix is returned as-is rather than guessed.
+    expect(recordPromptRequestId(event('user/message', { source: { kind: 'user', rpcId: 'peer.prompt:broken' } }))).toBe('peer.prompt:broken')
+    expect(recordPromptRequestId(event('assistant/message', {}))).toBeUndefined()
   })
 
   it('extracts assistant text blocks only', () => {

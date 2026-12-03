@@ -1261,13 +1261,13 @@ export function Sidebar(props: { ctx: Context; store: SidebarStore }) {
           // and unaffected.
           bottom: narrow && keyboardInset > 0 ? `${keyboardInset}px` : undefined,
         }}
-       
+
         data-dragging={anyDragging || undefined}
       >
           {!narrow && (
             <div
               className={clsx(css.panelResize, draggingWidth && css.panelResizeActive)}
-             
+
               onPointerDown={(event) => {
                 event.preventDefault()
                 event.currentTarget.setPointerCapture(event.pointerId)
@@ -1414,12 +1414,12 @@ export function Sidebar(props: { ctx: Context; store: SidebarStore }) {
           // "chat goes up but the bottom bar area is empty" bug.
           visibility: centerRect.right > 0 || state.bottomOpen ? undefined : 'hidden',
         }}
-       
+
         data-dragging={(draggingBottom || draggingCorner) || undefined}
       >
         <div
           className={clsx(css.bottomResize, draggingBottom && css.bottomResizeActive)}
-         
+
           onPointerDown={(event) => {
             event.preventDefault()
             event.currentTarget.setPointerCapture(event.pointerId)

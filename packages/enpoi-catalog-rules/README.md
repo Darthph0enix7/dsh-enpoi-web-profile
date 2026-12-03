@@ -18,8 +18,9 @@ enpoi-orchestration:
   catalogRules:
     version: 1
     privacy:
-      providers: { mistral: trains, groq: no-train }   # route id → trains | no-train
+      providers: { mistral: trains, groq: no-train }   # route id → trains | no-train | null (delete seed)
       models: { mistral/mistral-large-latest: no-train } # provider/model or bare id; beats provider
+      # useSeed: false                                  # drop the curated seed entirely
     visibility:
       hide:
         - id: zero-price
@@ -32,17 +33,24 @@ enpoi-orchestration:
 ```
 
 Predicates (all present clauses ANDed): `zeroPrice`, `maxPrice`, `tools`,
-`vision`, `reasoning`, `minContextWindow`, `provider`, `providerGlob`,
-`idGlob`, `nameGlob`, `noTraining`, `gated`. Unknown price/context/name fails
-the clause rather than guessing; **unknown privacy fails `noTraining` in both
-directions** — never treated as safe. The curated privacy seed lives in
-`src/rules.ts` and the profile settings document.
+`vision`, `audio`, `video`, `pdf`, `reasoning`, `minContextWindow`, `provider`,
+`providerGlob`, `idGlob`, `nameGlob`, `noTraining`, `gated`, `visible`. Unknown
+price/context/name fails the clause rather than guessing; **unknown privacy
+fails `noTraining` in both directions** — never treated as safe. `visible`
+reads the same per-model decision the picker uses (manual `hiddenModels`
+pins included), so a hidden or unknown-visibility model never silently joins
+a group; a hide rule cannot use the clause because its own result would feed
+the decision. The curated
+privacy seed lives in `src/rules.ts` and the profile settings document: a
+document value wins over the seed, `null` deletes one seeded entry (the lookup
+then falls through to the next level, `unknown` last), and `useSeed: false`
+drops the seed so only the document answers.
 
 ## Precedence
 
 Manual hidden (the picker's `uiPreferences.hiddenModels` plus
-`overrides.hidden`) > manual shown (`overrides.shown`) > gated marker > hide
-rules > default visible. The picker renders `decide()`'s `reason`, e.g.
+`overrides.hidden`) > manual shown (the picker's `uiPreferences.shownModels`
+plus `overrides.shown`) > gated marker > hide rules > default visible. The picker renders `decide()`'s `reason`, e.g.
 `hidden by rule: zero-price`, `gated`, `hidden manually`, or
 `pinned visible (rule: zero-price)`.
 
