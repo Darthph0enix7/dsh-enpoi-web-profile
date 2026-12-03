@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { readCatalogue } from '../src/catalogue.ts'
 import {
   decideVisibility, describePredicate, diffRules, evaluatePredicate, evaluateVisibility,
-  formatHiddenReason, globMatches, parseRulesDocument, resolvePrivacy, withHiddenPins,
+  formatHiddenReason, globMatches, parseRulesDocument, resolvePrivacy, withHiddenPins, withShownPins,
   type CatalogEntry, type ParsedRules,
 } from '../src/rules.ts'
 
@@ -31,6 +31,39 @@ describe('enpoi-catalog-rules privacy', () => {
     expect(resolvePrivacy('mystery-route', 'other', overrides)).toBe('no-train')
     // `google: 'maybe'` is invalid, so the seed value survives.
     expect(resolvePrivacy('google', 'gemini-x', overrides)).toBe('trains')
+  })
+
+  it('deletes a seeded entry with a null marker, falling through to the next level', () => {
+    // A provider delete drops the seeded policy; the model then reads `unknown`.
+    expect(resolvePrivacy('google', 'gemini-x', { providers: { google: null } })).toBe('unknown')
+    // A model delete falls through to the surviving provider entry.
+    expect(resolvePrivacy('mistral', 'mistral-small-latest', { models: { 'mistral/mistral-small-latest': null } })).toBe('trains')
+    // Deleting both levels reaches `unknown` rather than the deleted seed.
+    expect(resolvePrivacy('mistral', 'mistral-small-latest', {
+      providers: { mistral: null },
+      models: { 'mistral/mistral-small-latest': null },
+    })).toBe('unknown')
+    // An absent key is not a delete: the seed still answers.
+    expect(resolvePrivacy('groq', 'llama-3.3-70b', { providers: { google: null } })).toBe('no-train')
+  })
+
+  it('drops the whole seed with useSeed: false and answers only from the document', () => {
+    const overrides = { useSeed: false, providers: { google: 'no-train' } }
+    expect(resolvePrivacy('google', 'gemini-x', overrides)).toBe('no-train')
+    expect(resolvePrivacy('groq', 'llama-3.3-70b', overrides)).toBe('unknown')
+    expect(resolvePrivacy('mistral', 'mistral-small-latest', overrides)).toBe('unknown')
+    // The document's own model entries still beat its provider entries.
+    expect(resolvePrivacy('google', 'gemini-x', { ...overrides, models: { 'google/gemini-x': 'trains' } })).toBe('trains')
+    // `useSeed: true` keeps the default behavior.
+    expect(resolvePrivacy('groq', 'llama-3.3-70b', { useSeed: true })).toBe('no-train')
+  })
+
+  it('keeps the delete marker and seed switch through a parsed document', () => {
+    const rules = rulesOf({
+      privacy: { useSeed: false, providers: { google: 'trains' }, models: { 'google/gemini-x': null } },
+    })
+    expect(resolvePrivacy('google', 'gemini-x', rules.privacy)).toBe('trains')
+    expect(resolvePrivacy('groq', 'llama-3.3-70b', rules.privacy)).toBe('unknown')
   })
 
   it('never reports unknown as safe for a noTraining predicate in either direction', () => {
@@ -70,6 +103,15 @@ describe('enpoi-catalog-rules predicates', () => {
     expect(evaluatePredicate(unknownContext, { minContextWindow: 1 }, 'unknown').matched).toBe(false)
   })
 
+  it('matches the disclosure-side modality clauses', () => {
+    const omni = entry({ provider: 'p', id: 'omni', input: ['text', 'image', 'audio', 'video', 'pdf'] })
+    expect(evaluatePredicate(omni, { audio: true, video: true, pdf: true }, 'unknown').matched).toBe(true)
+    expect(evaluatePredicate(omni, { audio: false }, 'unknown')).toEqual({ matched: false, failed: 'no audio' })
+    const textOnly = entry({ provider: 'p', id: 'text-only', input: ['text'] })
+    expect(evaluatePredicate(textOnly, { audio: true }, 'unknown')).toEqual({ matched: false, failed: 'audio' })
+    expect(evaluatePredicate(textOnly, { audio: false, video: false, pdf: false }, 'unknown').matched).toBe(true)
+  })
+
   it('matches provider ids, globs, and refuses an empty predicate', () => {
     const target = entry({ provider: 'opencode-go', id: 'qwen3.8-2.4t-a95b', name: 'Qwen 3.8 2.4T' })
     expect(evaluatePredicate(target, { provider: 'opencode-go' }, 'unknown').matched).toBe(true)
@@ -85,6 +127,7 @@ describe('enpoi-catalog-rules predicates', () => {
   it('describes predicates for reasons, including zero-price', () => {
     expect(describePredicate({ zeroPrice: true })).toBe('zero-price')
     expect(describePredicate({ tools: true, minContextWindow: 32_768 })).toBe('tool-calling + context ≥ 32768')
+    expect(describePredicate({ audio: true, video: true, pdf: true })).toBe('audio + video + pdf')
     expect(describePredicate({})).toBe('empty predicate')
   })
 })
@@ -160,6 +203,7 @@ describe('enpoi-catalog-rules visibility precedence', () => {
                   { id: 'kilo-auto/efficient', name: 'Auto Efficient', isFree: false, gated: true, gateReason: 'sign-in required' },
                   { id: 'kilo-auto/free', name: 'Auto Free', isFree: true },
                   { id: 'hand-added' },
+                  { id: 'kilo-auto/retired', source: 'pinned-in-use', deprecated: true },
                 ],
               },
             },
@@ -167,11 +211,15 @@ describe('enpoi-catalog-rules visibility precedence', () => {
         : undefined,
     }
     const entries = readCatalogue(settings)
-    expect(entries.map(item => item.id)).toEqual(['kilo-auto/efficient', 'kilo-auto/free', 'hand-added'])
+    expect(entries.map(item => item.id)).toEqual(['kilo-auto/efficient', 'kilo-auto/free', 'hand-added', 'kilo-auto/retired'])
     expect(entries[0]).toMatchObject({ provider: 'kilo', gated: true, gateReason: 'sign-in required' })
     expect(entries[1]?.gated).toBeUndefined()
     expect(entries[1]?.gateReason).toBeUndefined()
     expect(entries[2]?.gated).toBeUndefined()
+    // The provider sync's endpoint-dropped record is read through this same
+    // projection so a consumer can refuse it instead of offering it.
+    expect(entries[3]).toMatchObject({ provider: 'kilo', deprecated: true })
+    expect(entries[1]?.deprecated).toBeUndefined()
   })
 
   it('defaults to visible with a null reason', () => {
@@ -185,6 +233,20 @@ describe('enpoi-catalog-rules visibility precedence', () => {
     // A manual visible pin still beats the merged hidden pin only when the hidden pin is absent.
     const shown = withHiddenPins(rulesOf({ overrides: { shown: { p: ['free'] } } }), { q: ['other'] })
     expect(decideVisibility(free, shown, 'unknown')).toMatchObject({ state: 'visible', source: 'manual', reason: 'pinned visible' })
+  })
+
+  it('merges the picker shownModels map as manual shown pins, gated entries included', () => {
+    const gated = entry({ provider: 'p', id: 'free', cost: { input: 0, output: 0 }, gated: true, gateReason: 'sign-in required' })
+    const rules = withShownPins(rulesOf({ visibility: { hide: [{ when: { zeroPrice: true } }] } }), { p: ['free'], q: ['other'] })
+    expect(decideVisibility(gated, rules, 'unknown')).toMatchObject({
+      state: 'visible', source: 'manual', reason: 'pinned visible (rule: zero-price)',
+    })
+    // Document pins survive the union; malformed rows are skipped.
+    const union = withShownPins(rulesOf({ overrides: { shown: { p: ['stay'] } } }), { p: ['free', 7], q: 'nope' })
+    expect(union.overrides.shown).toMatchObject({ p: ['stay', 'free'] })
+    // A hidden pin for the same entry still beats the shown pin.
+    const both = withShownPins(withHiddenPins(rulesOf(undefined), { p: ['free'] }), { p: ['free'] })
+    expect(decideVisibility(gated, both, 'unknown')).toMatchObject({ state: 'hidden', source: 'manual', reason: 'hidden manually' })
   })
 
   it('warns when a hide rule or a manual pin matches nothing', () => {
@@ -240,5 +302,40 @@ describe('enpoi-catalog-rules edit diff', () => {
   it('surfaces the proposed document warnings in the diff', () => {
     const diff = diffRules(rulesOf(undefined), rulesOf({ visibility: { hide: [{ when: { provider: 'ghost' } }] } }), catalogue)
     expect(diff.warnings.some(line => line.includes('matched no catalogue entries'))).toBe(true)
+  })
+})
+
+describe('enpoi-catalog-rules visible clause', () => {
+  const free = entry({ provider: 'groq', id: 'free-tools', cost: { input: 0, output: 0 } })
+
+  it('matches a visible model and leaves the other clauses unchanged', () => {
+    const visible = () => true
+    expect(evaluatePredicate(free, { zeroPrice: true, visible: true }, 'unknown', visible)).toEqual({ matched: true })
+    // Without the clause the same entry matches the same predicate: `visible`
+    // only filters, it never changes what a visible model satisfies.
+    expect(evaluatePredicate(free, { zeroPrice: true }, 'unknown', visible)).toEqual({ matched: true })
+    expect(evaluatePredicate(free, { visible: false }, 'unknown', visible)).toEqual({ matched: false, failed: 'hidden' })
+  })
+
+  it('excludes a hidden model', () => {
+    expect(evaluatePredicate(free, { zeroPrice: true, visible: true }, 'unknown', () => false))
+      .toEqual({ matched: false, failed: 'visible' })
+  })
+
+  it('fails the clause when visibility is unknown', () => {
+    // A hidden/unknown model must not silently join a group: no lookup, and a
+    // lookup that answers undefined, both fail in either direction.
+    expect(evaluatePredicate(free, { visible: true }, 'unknown'))
+      .toEqual({ matched: false, failed: 'visible' })
+    expect(evaluatePredicate(free, { visible: false }, 'unknown', () => undefined))
+      .toEqual({ matched: false, failed: 'hidden' })
+  })
+
+  it('parses and describes the clause', () => {
+    expect(describePredicate({ visible: true })).toBe('visible')
+    expect(describePredicate({ visible: false, tools: true })).toBe('tool-calling + hidden')
+    const selector = parseRulesDocument({ visibility: { hide: [{ when: { visible: true } }] } })
+    expect(selector.hide).toHaveLength(1)
+    expect(selector.hide[0]!.when).toEqual({ visible: true })
   })
 })

@@ -8,14 +8,13 @@ import {
 } from '../src/index'
 
 describe('enpoi-capabilities unit & enforcement suite', () => {
-  it('initializes defaults correctly (MCP default OFF, skills/tools default ON)', () => {
+  it('initializes defaults correctly (no MCP defaults, skills/tools default ON)', () => {
     const state = initialCapabilitiesState()
 
-    // MCP servers must be default OFF per user directive
-    expect(state.mcp['plane-mcp']).toBe(false)
-    // Settings-owned servers are not hardcoded descriptors: they merge in from
-    // global defaults, not from this catalog.
-    expect(state.mcp['custom-mcp']).toBeUndefined()
+    // No MCP server ships as a default; every MCP row is settings-owned and
+    // merges in from global defaults, never from this catalog.
+    expect(state.mcp).toEqual({})
+    expect(state.mcp['plane-mcp']).toBeUndefined()
 
     // Skills must be default ON
     expect(state.skills['tier2-workflow']).toBe(true)
@@ -161,6 +160,20 @@ describe('enpoi-capabilities unit & enforcement suite', () => {
     // A pull of one server does not open another.
     const other = evaluateToolCall('mcp__plane__list_projects', {}, off, catalog, new Set(['other-mcp']))
     expect(other.allowed).toBe(false)
+  })
+
+  it('allows a server owned by the upstream mcp-manager even when the fork catalog does not list it', () => {
+    const off = initialCapabilitiesState({ mcp: {} })
+    const catalog = { test: { serverName: 'test', managed: true } }
+
+    // The manager entry is live (its tools are registered by mcp-client), so
+    // the world gate must not refuse it. Policy still gates it separately.
+    expect(evaluateToolCall('mcp__test__echo', {}, off, catalog).allowed).toBe(true)
+
+    // Any server outside both registries still fails closed.
+    const ghost = evaluateToolCall('mcp__other__echo', {}, off, catalog)
+    expect(ghost.allowed).toBe(false)
+    expect(ghost.syntheticResult).toContain('is not mounted')
   })
 
   it('strips disabled skills from catalog text and entries, and drops no-op updates', async () => {

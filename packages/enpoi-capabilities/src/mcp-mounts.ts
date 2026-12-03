@@ -89,6 +89,8 @@ export interface McpServerRecord {
   serverName?: string
   url?: string
   mode?: string
+  /** Owned by upstream mcp-manager (Settings → MCP); always live, never forked. */
+  managed?: boolean
 }
 
 /** The mode of one catalog entry; absent means always-on (pre-existing behavior). */
@@ -168,27 +170,20 @@ export function mcpWorldOf(
 }
 
 /**
- * The agent-visible ids of one session: the session's world plus the
- * switched-on servers it may still pull (on-demand, unmounted). A server the
- * operator switched OFF is invisible until something pulls it in — "the agent
- * doesn't even see it".
- * @param catalog - the configured servers.
- * @param masterEnabled - ids whose `capabilities.mcp[id]` is true.
- * @param world - the session's world (`mcpWorldOf`).
- * @param sessionOverrides - the session's explicit `capabilities.mcp` overrides.
- * @returns a fresh visible set.
+ * The agent-visible ids of one session: all configured servers in catalog
+ * are visible to `mcp list`, displaying their truthful state:
+ * - mounted (connected in this session)
+ * - available (always-on, ready to use)
+ * - disabled (on-demand / default-off, mountable via `mcp mount <id>` or skill hint)
+ * - unavailable (error / no url)
  */
 export function mcpVisibleIds(
   catalog: Record<string, McpServerRecord>,
-  masterEnabled: ReadonlySet<string>,
-  world: ReadonlySet<string>,
-  sessionOverrides: Readonly<Record<string, boolean>>,
+  _masterEnabled?: ReadonlySet<string>,
+  _world?: ReadonlySet<string>,
+  _sessionOverrides?: Readonly<Record<string, boolean>>,
 ): Set<string> {
-  const visible = new Set(world)
-  for (const id of masterEnabled) {
-    if (catalog[id] !== undefined && sessionOverrides[id] !== false) visible.add(id)
-  }
-  return visible
+  return new Set(Object.keys(catalog))
 }
 
 /**
@@ -224,6 +219,9 @@ export function mcpToolDenyReason(
   const entry = Object.entries(catalog).find(([id, def]) => serverNameOf(id, def) === server)
   if (entry === undefined) return ''
   const [id, def] = entry
+  // An upstream mcp-manager server is connected by that manager; its lifecycle
+  // is not this fork's session world, so it is always callable here.
+  if (def.managed === true) return ''
   if (world.has(id)) return ''
   if (!masterEnabled.has(id)) {
     return `${toolName} is not available: its MCP server "${id}" is disabled by the operator (capabilities.mcp.${id} is not true). Pull it in for this session with a skill's mcp: hint, an explicit mcp mount, or the session switch.`
@@ -282,12 +280,18 @@ export function buildMountRows(
       const serverName = serverNameOf(id, record)
       const toolCount = counts.get(serverName) ?? 0
       const error = errors.get(id)
-      const enabled = masterEnabled.has(id)
-      const inWorld = world.has(id)
+      const managed = record.managed === true
+      const enabled = managed || masterEnabled.has(id)
+      const inWorld = managed || world.has(id)
       const live = connected.has(id)
       let state: McpMountRow['state']
       let reason = ''
-      if (!enabled && !inWorld) {
+      if (managed) {
+        // The upstream manager owns connect/disconnect; Settings → MCP is the
+        // only place to change it, so the row is honestly mounted here.
+        state = error !== undefined ? 'unavailable' : 'mounted'
+        reason = error ?? ''
+      } else if (!enabled && !inWorld) {
         state = 'disabled'
         reason = mcpDisabledReason(id)
       } else if (error !== undefined) {

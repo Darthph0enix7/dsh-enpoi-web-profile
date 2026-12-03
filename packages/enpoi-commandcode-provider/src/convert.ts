@@ -11,17 +11,24 @@
  * 1. media-type detection order is `mediaType → mimeType → media_type → the
  *    `data:` header → application/octet-stream` (checking only `mimeType`
  *    inlined raw base64 as text and produced ~1.5M-token requests);
- * 2. a binary image inside a tool result is hoisted out and re-emitted as a
- *    synthetic user message immediately after the tool message (the API
- *    accepts images only in user content), and user-attached images ride a
- *    per-request size budget (12 images / 16 MiB, 8 MiB per image) that keeps
- *    the newest and omits the oldest;
- * 3. the keypool sanitizer (embedded-base64 scrub, 200k text cap, older-turn
- *    image stripping) is NOT duplicated here — it runs once, in the keypool,
- *    for every harness.
+ * 2. a binary image inside a tool result is hoisted out and re-emitted as one
+ *    synthetic user message after the last result of its contiguous
+ *    tool-result batch (the API accepts images only in user content and
+ *    requires every result of an assistant tool-call batch to follow it
+ *    directly); user-attached images ride a per-request size budget (12
+ *    images / 16 MiB, 8 MiB per image) that keeps the newest and omits the
+ *    oldest — the request's only image budget;
+ * 3. text sanitization (embedded-base64 scrub, 200k cap) happens here, at the
+ *    conversion seam, when the route has no keypool proxy in front of it
+ *    (`sanitizeText` input). The default keypool route leaves it to the proxy
+ *    so its forwarded bytes stay unchanged.
  *
  * @module dsh-enpoi-commandcode-provider/convert
  */
+
+import { placeToolBatchExtras } from '@deepseek-ai/dsh-llm/src/tool-batch.ts'
+import type { ToolBatchEntry } from '@deepseek-ai/dsh-llm/src/tool-batch.ts'
+import { sanitizeText } from './sanitize.js'
 
 /** One part-like object accepted from a caller (AI-SDK-shaped or harness-built). */
 export interface CcInputPart {
@@ -117,13 +124,29 @@ export interface BuildRequestInput {
   temperature?: number
   /** Exact, catalog-selected reasoning effort (never invented here). */
   reasoningEffort?: string
-  /** Whether the target model accepts image input; comes from the catalog. */
+  /**
+   * Whether the target model accepts image input; only `true` admits images.
+   * Absent means the capability was not stated, so images degrade to text.
+   */
   visionEnabled?: boolean
+  /**
+   * Run the keypool text sanitizer over message text (embedded-base64 scrub,
+   * 200k cap). The pooled native route sets this because no keypool proxy
+   * sanitizes the body downstream; the default keypool route leaves it unset
+   * so the bytes it forwards are exactly what they have always been.
+   */
+  sanitizeText?: boolean
   /** Optional resolution hook for caller-shaped image parts (legacy callers). */
   resolveImage?: (part: CcInputPart) => string | undefined
   workingDir?: string
   now?: Date
 }
+
+/** Text transform applied at conversion: the sanitizer, or the identity for proxy-fronted routes. */
+type TextScrub = (text: string) => string
+
+/** No-op scrub for routes whose keypool proxy owns sanitization. */
+const KEEP_TEXT: TextScrub = text => text
 
 interface ForwardedImage {
   mediaType: string
@@ -364,8 +387,9 @@ function convertUserContent(
   forwarder: ImageForwarder,
   resolveImage: ((part: CcInputPart) => string | undefined) | undefined,
   plan: UserImagePlan,
+  scrub: TextScrub,
 ): CcUserContent {
-  if (typeof content === 'string') return content
+  if (typeof content === 'string') return scrub(content)
   const parts: Array<{ type: string; [key: string]: unknown }> = []
   let hasMultimodal = false
   for (const part of content) {
@@ -380,8 +404,13 @@ function convertUserContent(
     }
     if (isBinaryLikePart(part)) parts.push({ type: 'text', text: describeBinaryPart(part) })
   }
-  if (!hasMultimodal) return parts.map(part => part.type === 'text' ? String(part.text) : '').join('\n')
-  return parts
+  // The scrub applies to exactly the text the wire receives: once over the
+  // joined string a text-only message collapses to, or per part when the
+  // message stays multimodal and each text part keeps its own slot.
+  if (!hasMultimodal) return scrub(parts.map(part => part.type === 'text' ? String(part.text) : '').join('\n'))
+  return parts.map(part => part.type === 'text' && typeof part.text === 'string'
+    ? { ...part, text: scrub(part.text) }
+    : part)
 }
 
 function imageFingerprint(dataUri: string): string {
@@ -390,8 +419,8 @@ function imageFingerprint(dataUri: string): string {
 
 /**
  * Decide what happens to one binary tool-result part: images ride the
- * forwarder (re-emitted as a user message after the tool message), everything
- * else — and every over-budget image — becomes a short note.
+ * forwarder (re-emitted as one user message after the last result of the
+ * batch), everything else — and every over-budget image — becomes a short note.
  */
 function handleBinaryPart(part: CcInputPart, forwarder: ImageForwarder): string {
   const mediaType = detectMediaType(part)
@@ -423,9 +452,9 @@ function handleBinaryPart(part: CcInputPart, forwarder: ImageForwarder): string 
 }
 
 /**
- * One tool-result content part as text. Text passes through unchanged: the
- * keypool sanitizer owns embedded-base64 scrubbing and the 200k text cap, and
- * duplicating it here would drift from every other harness.
+ * One tool-result content part as text. Parts are joined first and the scrub
+ * runs once on the joined output, so the 200k cap sees the value the wire
+ * receives rather than each fragment in isolation.
  */
 function toolResultText(part: CcInputPart, forwarder: ImageForwarder): string {
   if (part.type === 'text' && typeof part.text === 'string') return part.text
@@ -469,13 +498,29 @@ function toolNamesById(messages: readonly CcInputMessage[]): Map<string, string>
  * @returns the envelope to POST to `/alpha/generate`.
  */
 export function buildRequest(input: BuildRequestInput): CcEnvelope {
-  const forwarder = createImageForwarder(input.visionEnabled !== false)
+  const scrub = input.sanitizeText === true ? sanitizeText : KEEP_TEXT
+  const forwarder = createImageForwarder(input.visionEnabled === true)
   const userImagePlan = forwarder.enabled
     ? planUserImages(input.messages, input.resolveImage)
     : new Map<CcInputPart, string | null>()
   const names = toolNamesById(input.messages)
-  const messages: CcMessage[] = []
+  const entries: ToolBatchEntry<CcMessage, ForwardedImage>[] = []
   let system = input.system ?? ''
+
+  /**
+   * Render the images forwarded for one tool-result batch as one user message.
+   * `placeToolBatchExtras` guarantees this lands after the batch's LAST result:
+   * images cannot ride inside a tool result, and splitting the batch's results
+   * with a user message makes the API reject every call after the split as
+   * missing its result.
+   */
+  const renderForwardedImages = (pending: readonly ForwardedImage[]): CcMessage => ({
+    role: 'user',
+    content: [
+      { type: 'text', text: 'Images returned by the tool call(s) above:' },
+      ...pending.map(image => ({ type: 'image', image: image.dataUri, mimeType: image.mediaType })),
+    ],
+  })
 
   for (const message of input.messages) {
     if (message.role === 'system') {
@@ -493,9 +538,12 @@ export function buildRequest(input: BuildRequestInput): CcEnvelope {
     if (message.role === 'developer') continue
 
     if (message.role === 'user') {
-      messages.push({
-        role: 'user',
-        content: convertUserContent(message.content, forwarder, input.resolveImage, userImagePlan),
+      entries.push({
+        kind: 'message',
+        message: {
+          role: 'user',
+          content: convertUserContent(message.content, forwarder, input.resolveImage, userImagePlan, scrub),
+        },
       })
       continue
     }
@@ -505,9 +553,9 @@ export function buildRequest(input: BuildRequestInput): CcEnvelope {
       if (typeof message.content !== 'string') {
         for (const part of message.content) {
           if (part.type === 'text' && typeof part.text === 'string') {
-            parts.push({ type: 'text', text: part.text })
+            parts.push({ type: 'text', text: scrub(part.text) })
           } else if (part.type === 'reasoning' && typeof part.text === 'string') {
-            parts.push({ type: 'reasoning', text: part.text })
+            parts.push({ type: 'reasoning', text: scrub(part.text) })
           } else if (part.type === 'tool-call') {
             parts.push({
               type: 'tool-call',
@@ -518,16 +566,16 @@ export function buildRequest(input: BuildRequestInput): CcEnvelope {
           }
         }
       }
-      if (parts.length > 0) messages.push({ role: 'assistant', content: parts })
+      if (parts.length > 0) entries.push({ kind: 'message', message: { role: 'assistant', content: parts } })
       continue
     }
 
     // tool
     const results: CcToolResultContent[] = []
     const callId = message.toolCallId ?? ''
-    const value = typeof message.content === 'string'
+    const value = scrub(typeof message.content === 'string'
       ? message.content
-      : message.content.map(part => toolResultText(part, forwarder)).join('\n')
+      : message.content.map(part => toolResultText(part, forwarder)).join('\n'))
     results.push({
       type: 'tool-result',
       toolCallId: callId,
@@ -536,27 +584,26 @@ export function buildRequest(input: BuildRequestInput): CcEnvelope {
         ? { type: 'error-text', value }
         : { type: 'text', value },
     })
-    messages.push({ role: 'tool', content: results })
-
-    // Images cannot ride inside a tool result: re-emit them as the very next
-    // user message, exactly as the vendor CLI's hoistToolResultImages does.
-    if (forwarder.images.length > 0) {
-      const pending = forwarder.images.splice(0, forwarder.images.length)
-      messages.push({
-        role: 'user',
-        content: [
-          { type: 'text', text: 'Images returned by the tool call(s) above:' },
-          ...pending.map(image => ({ type: 'image', image: image.dataUri, mimeType: image.mediaType })),
-        ],
-      })
+    // Extras from this result join the batch; the core helper moves them after
+    // the batch's LAST result, never between two results.
+    entries.push({ kind: 'message', message: { role: 'tool', content: results } })
+    for (const image of forwarder.images.splice(0, forwarder.images.length)) {
+      entries.push({ kind: 'extra', extra: image })
     }
   }
+  const messages = placeToolBatchExtras(entries, {
+    isToolResult: message => message.role === 'tool',
+    renderExtras: renderForwardedImages,
+  })
 
   const params: CcEnvelope['params'] = {
     model: input.model,
     messages,
     tools: [...(input.tools ?? [])],
     system,
+    // The adapter resolves the catalog's output ceiling as the call default
+    // (`resolveModel().defaultMaxTokens`); this literal only covers a route
+    // whose catalog declares no capacity.
     max_tokens: input.maxTokens ?? 16384,
     stream: true,
     ...input.reasoningEffort === undefined ? {} : { reasoning_effort: input.reasoningEffort },

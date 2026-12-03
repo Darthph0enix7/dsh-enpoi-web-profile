@@ -1,7 +1,72 @@
 // src/index.ts
+import Schema from "@deepseek-ai/schemastery";
 import { readOrchestrationDocument } from "dsh-enpoi-contracts";
 var name = "enpoi-model-chains";
-var inject = ["settings"];
+var BuiltinChainSelectorSchema = Schema.object({
+  when: Schema.dict(Schema.any()).required(),
+  adopt: Schema.boolean().default(false),
+  label: Schema.string()
+});
+var BuiltinChainLinkSchema = Schema.object({
+  provider: Schema.string().required(),
+  model: Schema.string().required(),
+  effort: Schema.string()
+});
+var BuiltinChainSchema = Schema.object({
+  label: Schema.string(),
+  links: Schema.array(BuiltinChainLinkSchema).default([]),
+  selectors: Schema.array(BuiltinChainSelectorSchema).default([]),
+  attempts: Schema.natural().min(1),
+  onCut: Schema.union(["failover", "continue"]),
+  disabled: Schema.boolean().default(false)
+});
+var SHIPPED_FREE_CHAIN = Object.freeze({
+  label: "Free",
+  selectors: Object.freeze([Object.freeze({
+    when: Object.freeze({
+      zeroPrice: true,
+      tools: true,
+      gated: false,
+      visible: true,
+      minContextWindow: 65536
+    }),
+    adopt: true
+  })]),
+  disabled: false
+});
+var SHIPPED_BUILTIN_CHAINS = Object.freeze({
+  free: SHIPPED_FREE_CHAIN
+});
+var Config = Schema.object({
+  builtinChains: Schema.dict(BuiltinChainSchema).default(structuredClone(SHIPPED_BUILTIN_CHAINS))
+});
+function builtinChainsOf(config) {
+  return config?.builtinChains ?? SHIPPED_BUILTIN_CHAINS;
+}
+var LEGACY_FREE_GROUP_ID = "free";
+var LEGACY_FREE_MIGRATION = "legacy-free";
+var RETIRED_OPENCODE_FREE_MODELS = Object.freeze([
+  "ling-3.0-flash-fin-free"
+]);
+var RETIRED_OPENCODE_PROVIDER = "opencode";
+var RETIRED_ROW_FIELDS = /* @__PURE__ */ new Set(["label", "links", "attempts", "onCut", "disabled"]);
+var RETIRED_LINK_FIELDS = /* @__PURE__ */ new Set(["provider", "model"]);
+function isRetiredFreeModel(model) {
+  return RETIRED_OPENCODE_FREE_MODELS.includes(model) || model.endsWith("-free");
+}
+function isRetiredFreeRow(raw) {
+  if (!isRecord(raw)) return false;
+  if (Object.keys(raw).some((field) => !RETIRED_ROW_FIELDS.has(field))) return false;
+  if (raw.disabled !== true) return false;
+  const links = raw.links;
+  if (!Array.isArray(links) || links.length === 0) return false;
+  return links.every((link) => isRecord(link) && Object.keys(link).every((field) => RETIRED_LINK_FIELDS.has(field)) && link.provider === RETIRED_OPENCODE_PROVIDER && typeof link.model === "string" && isRetiredFreeModel(link.model));
+}
+function legacyFreeWarning(linkCount) {
+  return `[enpoi-model-chains] chain "${LEGACY_FREE_GROUP_ID}": ignored the retired static free row (${String(linkCount)} ${RETIRED_OPENCODE_PROVIDER}/*-free link(s), disabled) and applied the shipped free group \u2014 "Customize" writes a real row; editing the legacy row stops the migration
+`;
+}
+var inject = ["settings", "catalogRules"];
 var ORCH_NS = "enpoi-orchestration";
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -27,14 +92,14 @@ function parseChainSelector(raw, warn) {
     ...label !== void 0 ? { label } : {}
   });
 }
-function parseChainEntry(id, raw, warn) {
+function parseChainRaw(id, raw, warn) {
   if (raw === void 0 || raw === null) return void 0;
   if (!isRecord(raw)) {
     warn(`[enpoi-model-chains] chain "${id}" is not an object \u2014 ignored
 `);
     return void 0;
   }
-  if (raw.disabled === true) return void 0;
+  const disabled = raw.disabled === true;
   const rawLinks = raw.links;
   if (rawLinks !== void 0 && !Array.isArray(rawLinks)) {
     warn(`[enpoi-model-chains] chain "${id}" has no links array \u2014 ignored
@@ -93,14 +158,22 @@ function parseChainEntry(id, raw, warn) {
   const attemptsValue = raw.attempts;
   const attempts = typeof attemptsValue === "number" && Number.isFinite(attemptsValue) && attemptsValue >= 1 ? Math.floor(attemptsValue) : void 0;
   const onCut = raw.onCut === "continue" ? "continue" : raw.onCut === "failover" ? "failover" : void 0;
-  return Object.freeze({
-    id,
-    ...label !== void 0 ? { label } : {},
-    links: Object.freeze(links),
-    ...selectors.length > 0 ? { selectors: Object.freeze(selectors) } : {},
-    ...attempts !== void 0 ? { attempts } : {},
-    ...onCut !== void 0 ? { onCut } : {}
-  });
+  return {
+    disabled,
+    chain: Object.freeze({
+      id,
+      ...label !== void 0 ? { label } : {},
+      links: Object.freeze(links),
+      ...selectors.length > 0 ? { selectors: Object.freeze(selectors) } : {},
+      ...attempts !== void 0 ? { attempts } : {},
+      ...onCut !== void 0 ? { onCut } : {}
+    })
+  };
+}
+function parseChainEntry(id, raw, warn) {
+  const parsed = parseChainRaw(id, raw, warn);
+  if (parsed === void 0 || parsed.disabled) return void 0;
+  return parsed.chain;
 }
 function readRawChains(ctx) {
   try {
@@ -126,12 +199,13 @@ function linkKey(link) {
 var ModelChainsResolver = class {
   /**
    * @param readRaw - reader for the raw `chains` map (ctx-bound in production).
-   * @param options - optional selector expander and warning sink.
+   * @param options - optional selector expander, warning sink, and built-in inventory.
    */
   constructor(readRaw, options = {}) {
     this.readRaw = readRaw;
     this.options = options;
     this.raw = this.readRaw();
+    this.builtin = options.builtinChains ?? {};
   }
   raw;
   cache = /* @__PURE__ */ new Map();
@@ -140,11 +214,86 @@ var ModelChainsResolver = class {
   announced = /* @__PURE__ */ new Set();
   lastResolved = /* @__PURE__ */ new Map();
   baselines = /* @__PURE__ */ new Map();
+  /** Built-in groups: a settings row with the same id replaces one entirely. */
+  builtin;
+  /** Memoized resolved-group projection; cleared whenever an input moves. */
+  resolved;
   /** Re-read the settings document; the next resolve builds fresh snapshots. */
   refresh() {
     this.raw = this.readRaw();
     this.cache.clear();
+    this.resolved = void 0;
     this.baselines.clear();
+  }
+  /**
+   * Drop the memoized projection without re-baselining selectors. A catalogue
+   * change moves what the selectors match but is not an operator adoption
+   * decision, so `adopt: false` baselines must survive it.
+   */
+  invalidateResolvedGroups() {
+    this.resolved = void 0;
+  }
+  /**
+   * Project every stored group into its resolved state for the published
+   * artifact. Disabled groups are included (clients render them as disabled)
+   * and the projection never records an adoption baseline, so publishing it
+   * cannot change what a later `resolve()` answers.
+   * @returns the resolved state of every usable group, keyed by group id.
+   */
+  resolvedGroups() {
+    if (this.resolved !== void 0) return this.resolved;
+    const groups = {};
+    const project = (id, raw, source) => {
+      const migration = source === "settings" ? this.migrationOf(id) : void 0;
+      const effective = migration === void 0 ? raw : this.builtin[id];
+      const parseWarnings = [];
+      const parsed = parseChainRaw(id, effective, (line) => parseWarnings.push(line));
+      if (parsed === void 0) return;
+      const { chain, disabled } = parsed;
+      const expanded = this.expandChain(chain, false, false);
+      groups[id] = Object.freeze({
+        id,
+        ...chain.label !== void 0 ? { label: chain.label } : {},
+        links: chain.links,
+        selectors: chain.selectors ?? Object.freeze([]),
+        selectorMatches: Object.freeze(expanded.selectorMatches),
+        members: Object.freeze(expanded.links),
+        candidates: Object.freeze(expanded.candidates),
+        warnings: Object.freeze([
+          ...migration !== void 0 ? [legacyFreeWarning(migration.linkCount)] : [],
+          ...parseWarnings,
+          ...expanded.warnings
+        ]),
+        ...chain.attempts !== void 0 ? { attempts: chain.attempts } : {},
+        ...chain.onCut !== void 0 ? { onCut: chain.onCut } : {},
+        disabled,
+        source: migration === void 0 ? source : "builtin",
+        ...migration === void 0 && source === "settings" && Object.hasOwn(this.builtin, id) ? { overridesBuiltin: true } : {},
+        ...migration !== void 0 ? { migratedFrom: LEGACY_FREE_MIGRATION } : {}
+      });
+    };
+    for (const [id, raw] of Object.entries(this.raw)) project(id, raw, "settings");
+    for (const [id, raw] of Object.entries(this.builtin)) {
+      if (Object.hasOwn(this.raw, id)) continue;
+      project(id, raw, "builtin");
+    }
+    this.resolved = Object.freeze(groups);
+    return this.resolved;
+  }
+  /**
+   * Whether the document's row for `id` is the untouched retired free
+   * definition a built-in now answers for. Requires both the row and the
+   * built-in, so a composition without a `free` built-in keeps the row.
+   * @param id - group id being resolved.
+   * @returns the retired row's link count when it must be ignored, else undefined.
+   */
+  migrationOf(id) {
+    if (id !== LEGACY_FREE_GROUP_ID) return void 0;
+    if (!Object.hasOwn(this.raw, id) || !Object.hasOwn(this.builtin, id)) return void 0;
+    const row = this.raw[id];
+    if (!isRetiredFreeRow(row)) return void 0;
+    const links = isRecord(row) && Array.isArray(row.links) ? row.links : [];
+    return { linkCount: links.length };
   }
   /** The warning sink: injected in tests, stderr in production. */
   warn(line) {
@@ -153,11 +302,19 @@ var ModelChainsResolver = class {
       process.stderr.write(text);
     }))(line);
   }
-  /** Parse (and cache) one chain, with per-id warning dedupe. */
+  /**
+   * Parse (and cache) one chain, with per-id warning dedupe. A settings row
+   * with the id wins outright — including one that is malformed or disabled,
+   * so a row never silently falls back to the built-in it replaced. The one
+   * exception is the untouched retired free row, which is ignored so the
+   * built-in answers; any operator edit stops that on the next refresh.
+   */
   chainOf(key) {
     if (this.cache.has(key)) return this.cache.get(key);
+    const hasRow = Object.hasOwn(this.raw, key);
+    const raw = hasRow && this.migrationOf(key) !== void 0 ? this.builtin[key] : hasRow ? this.raw[key] : Object.hasOwn(this.builtin, key) ? this.builtin[key] : void 0;
     let reported = false;
-    const chain = parseChainEntry(key, this.raw[key], (line) => {
+    const chain = parseChainEntry(key, raw, (line) => {
       if (reported || this.warned.has(key)) return;
       reported = true;
       this.warned.add(key);
@@ -171,13 +328,17 @@ var ModelChainsResolver = class {
    * Merge explicit links with selector matches.
    * @param chain - parsed chain.
    * @param announce - whether newly joined links should be announced.
-   * @returns merged links, candidates held back by `adopt: false`, warnings.
+   * @param persist - whether an `adopt: false` baseline may be recorded (the
+   *   published artifact projects without touching resolve state).
+   * @returns merged links, candidates held back by `adopt: false`, warnings,
+   *   and the per-selector expansion the artifact carries.
    */
-  expandChain(chain, announce) {
+  expandChain(chain, announce, persist = true) {
     const links = [];
     const seen = /* @__PURE__ */ new Set();
     const warnings = [];
     const candidates = [];
+    const selectorMatches = [];
     const add = (link) => {
       const key = linkKey(link);
       if (seen.has(key)) return;
@@ -187,9 +348,20 @@ var ModelChainsResolver = class {
     for (const link of chain.links) add(link);
     const selectors = chain.selectors ?? [];
     selectors.forEach((selector, index) => {
+      const selectorWarnings = [];
       if (this.options.expandSelector === void 0) {
-        warnings.push(`[enpoi-model-chains] chain "${chain.id}" selector #${String(index + 1)}: catalogRules service absent \u2014 selector ignored
-`);
+        const line = `[enpoi-model-chains] chain "${chain.id}" selector #${String(index + 1)}: catalogRules service absent \u2014 selector ignored
+`;
+        selectorWarnings.push(line);
+        warnings.push(line);
+        selectorMatches.push(Object.freeze({
+          index,
+          when: selector.when,
+          adopt: selector.adopt,
+          ...selector.label !== void 0 ? { label: selector.label } : {},
+          links: Object.freeze([]),
+          warnings: Object.freeze(selectorWarnings)
+        }));
         return;
       }
       const selectionKey = `${chain.id}#${String(index)}`;
@@ -197,17 +369,38 @@ var ModelChainsResolver = class {
       try {
         expansion = this.options.expandSelector(selector, chain.id, index);
       } catch (error) {
-        warnings.push(`[enpoi-model-chains] chain "${chain.id}" selector #${String(index + 1)} failed: ${error instanceof Error ? error.message : String(error)}
-`);
+        const line = `[enpoi-model-chains] chain "${chain.id}" selector #${String(index + 1)} failed: ${error instanceof Error ? error.message : String(error)}
+`;
+        selectorWarnings.push(line);
+        warnings.push(line);
+        selectorMatches.push(Object.freeze({
+          index,
+          when: selector.when,
+          adopt: selector.adopt,
+          ...selector.label !== void 0 ? { label: selector.label } : {},
+          links: Object.freeze([]),
+          warnings: Object.freeze(selectorWarnings)
+        }));
         return;
       }
-      for (const line of expansion.warnings ?? []) warnings.push(line);
+      for (const line of expansion.warnings ?? []) {
+        selectorWarnings.push(line);
+        warnings.push(line);
+      }
       const matches = expansion.links.map((link) => Object.freeze({ provider: link.provider, model: link.model }));
+      selectorMatches.push(Object.freeze({
+        index,
+        when: selector.when,
+        adopt: selector.adopt,
+        ...selector.label !== void 0 ? { label: selector.label } : {},
+        links: Object.freeze(matches),
+        warnings: Object.freeze(selectorWarnings)
+      }));
       if (selector.adopt === false) {
         let baseline = this.baselines.get(selectionKey);
         if (baseline === void 0) {
           baseline = new Set(matches.map(linkKey));
-          this.baselines.set(selectionKey, baseline);
+          if (persist) this.baselines.set(selectionKey, baseline);
         }
         for (const link of matches) {
           if (baseline.has(linkKey(link))) add(link);
@@ -236,7 +429,7 @@ var ModelChainsResolver = class {
         }
       }
     }
-    return { links, candidates, warnings };
+    return { links, candidates, warnings, selectorMatches };
   }
   /** Write each expansion warning once per selector position. */
   reportWarnings(chainId, warnings) {
@@ -245,6 +438,18 @@ var ModelChainsResolver = class {
       this.selectorWarned.add(line);
       this.warn(line);
     }
+  }
+  /**
+   * Whether one chain id is declared and enabled, ignoring whether its
+   * selectors match anything yet. A settings row and a built-in group both
+   * count; a disabled or malformed entry does not.
+   * @param id - chain id.
+   * @returns true for a declared, enabled group.
+   */
+  declared(id) {
+    const key = typeof id === "string" ? id.trim() : "";
+    if (key === "") return false;
+    return this.chainOf(key) !== void 0;
   }
   /**
    * Resolve one chain id against the current snapshot.
@@ -307,7 +512,10 @@ var ModelChainsResolver = class {
     });
   }
 };
-function apply(ctx) {
+var RESOLVED_GROUPS_ARTIFACT = "modelChains.resolved";
+var CATALOG_NS = "llm-pi-ai";
+var ROUTE_HEALTH_ARTIFACT = "llm/route-health";
+function apply(ctx, config = {}) {
   const expander = (selector, chainId, selectorIndex) => {
     const rules = ctx.get("catalogRules");
     if (rules?.expandRawSelector !== void 0) return rules.expandRawSelector(selector);
@@ -318,23 +526,68 @@ function apply(ctx) {
 `]
     };
   };
-  const resolver = new ModelChainsResolver(() => readRawChains(ctx), { expandSelector: expander });
+  const resolver = new ModelChainsResolver(() => readRawChains(ctx), {
+    expandSelector: expander,
+    builtinChains: builtinChainsOf(config)
+  });
+  const publishResolvedGroups = () => {
+    const writer = ctx.get("settings");
+    writer?.publishArtifact?.(RESOLVED_GROUPS_ARTIFACT, resolver.resolvedGroups());
+  };
+  const publishRouteHealth = () => {
+    const llm = ctx.get("llm");
+    if (typeof llm?.routeHealth !== "function") return;
+    let view;
+    try {
+      view = llm.routeHealth();
+    } catch {
+      return;
+    }
+    const writer = ctx.get("settings");
+    writer?.publishArtifact?.(ROUTE_HEALTH_ARTIFACT, view);
+  };
   ctx.provide("modelChains", {
-    resolve: (id) => resolver.resolve(id),
+    resolve: (id) => {
+      const resolved = resolver.resolve(id);
+      publishResolvedGroups();
+      return resolved;
+    },
+    declared: (id) => resolver.declared(id),
     preview: (id) => resolver.preview(id)
   });
   const onNamespaceChange = ((ns) => {
-    if (String(ns) !== ORCH_NS) return;
-    resolver.refresh();
+    const key = String(ns);
+    if (key === ORCH_NS) {
+      resolver.refresh();
+      publishResolvedGroups();
+      return;
+    }
+    if (key !== CATALOG_NS) return;
+    resolver.invalidateResolvedGroups();
+    queueMicrotask(publishResolvedGroups);
   });
   ctx.on("settings/document-updated", onNamespaceChange);
   ctx.on("settings/updated", onNamespaceChange);
+  ctx.on("llm/route-health-updated", publishRouteHealth);
+  publishResolvedGroups();
+  publishRouteHealth();
   process.stderr.write("[enpoi-model-chains] mounted\n");
 }
 export {
+  Config,
+  LEGACY_FREE_GROUP_ID,
+  LEGACY_FREE_MIGRATION,
   ModelChainsResolver,
+  RESOLVED_GROUPS_ARTIFACT,
+  RETIRED_OPENCODE_FREE_MODELS,
+  ROUTE_HEALTH_ARTIFACT,
+  SHIPPED_BUILTIN_CHAINS,
+  SHIPPED_FREE_CHAIN,
   apply,
+  builtinChainsOf,
   inject,
+  isRetiredFreeModel,
+  isRetiredFreeRow,
   name,
   parseChainEntry,
   parseChainSelector,

@@ -4,21 +4,22 @@
  * facts the live mount depends on:
  *   1. a restriction installed through a scope tagged with the agent key hides
  *      inherited tools from `tools.schemas(agent)` and lifts cleanly;
- *   2. the plugin hides exactly the 12 on-demand members, keeps static tools,
+ *   2. the plugin hides exactly the 13 on-demand members, keeps static tools,
  *      and reveals a group only after `attach` + `turn/end`.
  */
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { apply } from '../src/index.js'
 
-const PEER = ['peer_status', 'peer_ask', 'peer_asks', 'peer_answer', 'peer_cancel']
-const DEBUG = [
-  'diagnostics_report', 'session_debug', 'session_event_read', 'session_event_search',
-  'session_event_trace', 'session_search', 'session_trace',
-]
+const PEER = ['peer_status', 'peer_sessions', 'peer_models', 'peer_switch_model', 'peer_ask', 'peer_asks', 'peer_answer', 'peer_cancel']
+const DEBUG = ['diagnostics_report', 'session_debug', 'session_event_trace', 'session_trace']
+const RECALL = ['session_event_read', 'session_event_search', 'session_search']
 
 function fixtureTool(name: string) {
   return {
@@ -30,11 +31,36 @@ function fixtureTool(name: string) {
   }
 }
 
+/**
+ * Structural Session for the merge's projection registry: the real
+ * `SessionProjectionRegistry` folds `session/event` emissions and reads the
+ * Session header, inherited count and snapshot, so a bare append list is not
+ * enough at a turn boundary.
+ */
+function fakeAgentSession(id: string) {
+  const events: Array<{ type: string; data?: unknown; seq: number }> = []
+  return {
+    id,
+    header: { id },
+    inheritedEventCount: 0,
+    get seq() { return events.length },
+    eventAt: (seq: number) => events[seq],
+    snapshotEvents: () => [...events],
+    append: (type: string, data: Record<string, unknown>) => {
+      const event = { type, data, seq: events.length }
+      events.push(event)
+      return event
+    },
+  }
+}
+
 async function setup() {
   const ctx = new Context()
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  for (const name of [...PEER, ...DEBUG, 'read', 'bash', 'synthetic_ungrouped']) ctx.tools.register(fixtureTool(name) as never)
+  await ctx.plugin(NativeToolExecutor)
+  for (const name of [...PEER, ...DEBUG, ...RECALL, 'read', 'bash', 'synthetic_ungrouped']) ctx.tools.register(fixtureTool(name) as never)
   return ctx
 }
 
@@ -64,16 +90,15 @@ describe('real composition: scope filter + plugin', () => {
     try {
       const appended: Array<{ type: string; data: any }> = []
       const projected = { attached: null as string[] | null }
-      const agent = {
-        id: 'agent-plugin',
-        session: {
-          id: 'session-plugin',
-          append: (type: string, data: any) => {
-            appended.push({ type, data })
-            if (type === 'tool-groups/change') projected.attached = data.attached
-          },
-        },
+      const session = fakeAgentSession('session-plugin')
+      const append = session.append
+      session.append = (type: string, data: Record<string, unknown>) => {
+        const event = append(type, data)
+        appended.push({ type, data })
+        if (type === 'tool-groups/change') projected.attached = data.attached as string[] | null
+        return event
       }
+      const agent = { id: 'agent-plugin', session }
       const projections = { stateOf: () => ({ attached: projected.attached }) }
       const settings = {
         get: (ns: string) => (ns === 'enpoi-orchestration'
@@ -92,6 +117,8 @@ describe('real composition: scope filter + plugin', () => {
       const base = ctx.tools.schemas(agent).map(tool => tool.name)
       expect([...PEER, ...DEBUG].every(name => !base.includes(name))).toBe(true)
       expect(['read', 'bash'].every(name => base.includes(name))).toBe(true)
+      // C5: the recall family is static — never hidden, attached or not.
+      expect(RECALL.every(name => base.includes(name))).toBe(true)
       // The ungrouped tool is not a group member: it must stay present.
       expect(base).toContain('synthetic_ungrouped')
 
@@ -100,30 +127,133 @@ describe('real composition: scope filter + plugin', () => {
 
       // Before the boundary the peer tool is not callable: the call must carry
       // the next-turn hint, not a bare UNKNOWN_TOOL.
-      const pending = await ctx.tools.execute({
+      const execute = (callId: string, name: string) => executeModelToolFixture(ctx, {
         signal: new AbortController().signal,
-        callId: 'c-pending' as never,
-        name: 'peer_status',
+        callId: callId as never,
+        name,
         arguments: {},
         agent: agent as never,
       })
+      const pending = await execute('c-pending', 'peer_status')
       expect(pending.isError).toBe(true)
       expect(JSON.stringify(pending.content)).toContain('End your turn now')
+      // P1 regression: the discovery listing follows the SAME schema and
+      // executor guard; an attach this turn must not leave it callable.
+      expect(base).not.toContain('peer_sessions')
+      const pendingSessions = await execute('c-pending-sessions', 'peer_sessions')
+      expect(pendingSessions.isError).toBe(true)
+      expect(JSON.stringify(pendingSessions.content)).toContain('End your turn now')
 
-      ctx.emit('session/event', agent.session as never, { type: 'turn/end', data: { turn: 1 } } as never)
+      ctx.emit('session/event', agent.session as never, { type: 'turn/end', data: { turn: 1 }, seq: agent.session.seq } as never)
       const after = ctx.tools.schemas(agent).map(tool => tool.name)
       expect(PEER.every(name => after.includes(name))).toBe(true)
       expect(DEBUG.every(name => !after.includes(name))).toBe(true)
       expect(after).toContain('synthetic_ungrouped')
+      expect(RECALL.every(name => after.includes(name))).toBe(true)
 
-      const settled = await ctx.tools.execute({
-        signal: new AbortController().signal,
-        callId: 'c-settled' as never,
-        name: 'peer_status',
-        arguments: {},
-        agent: agent as never,
-      })
+      const settled = await execute('c-settled', 'peer_status')
       expect(settled.isError).toBe(false)
+      const settledSessions = await execute('c-settled-sessions', 'peer_sessions')
+      expect(settledSessions.isError).toBe(false)
+
+      // Detach is applied at the next boundary: the discovery listing leaves
+      // the schema and the executor refuses with the attach hint again.
+      await definition!.execute({ action: 'detach', group: 'peer' }, { agent } as never)
+      ctx.emit('session/event', agent.session as never, { type: 'turn/end', data: { turn: 2 }, seq: agent.session.seq } as never)
+      const detached = ctx.tools.schemas(agent).map(tool => tool.name)
+      expect(detached).not.toContain('peer_sessions')
+      const refused = await execute('c-refused-sessions', 'peer_sessions')
+      expect(refused.isError).toBe(true)
+      expect(JSON.stringify(refused.content)).toContain('not attached')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('a mid-session seat switch lifts the previous seat filter instead of intersecting it', async () => {
+    const ctx = await setup()
+    const scopes: Array<ReturnType<typeof createScope>> = []
+    try {
+      const session = fakeAgentSession('session-seat-switch')
+      const agent = { id: 'agent-seat-switch', session }
+      ctx.provide('agents', { get: (id: string) => id === session.id ? agent : undefined } as never)
+      const projections = { stateOf: () => undefined }
+      const settings = { get: () => undefined }
+      for (const name of ['plugin_manager', 'cordis_inspect']) ctx.tools.register(fixtureTool(name) as never)
+      const mountSeat = async (seat: 'orchestrator' | 'creator') => {
+        const scope = createScope(ctx, {})
+        scopes.push(scope)
+        await scope.ctx.plugin({
+          name: `tool-groups-seat-${seat}`,
+          inject: ['tools', 'systemPrompt'],
+          apply(probeCtx: any) { apply(probeCtx, { seat }, { projections, settings, log: () => {} }) },
+        } as never)
+      }
+      // Production retains one instance per preset generation. Start on the
+      // orchestrator generation, whose filter must hide the creator group.
+      await mountSeat('orchestrator')
+      ctx.emit('agent/created', { agent } as never)
+      expect(ctx.tools.schemas(agent).map(tool => tool.name)).not.toContain('plugin_manager')
+
+      // The switch rebinds the agent to the (already retained) creator
+      // generation, whose instance installs its own filter; the previous
+      // generation's filter must be LIFTED, never intersected.
+      await mountSeat('creator')
+      ctx.emit('session/event', session as never, { type: 'agent-preset/selected', data: { agentPreset: 'creator' }, seq: 1 } as never)
+      const after = ctx.tools.schemas(agent).map(tool => tool.name)
+      // The creator seat's own authoring group is present...
+      expect(after).toContain('plugin_manager')
+      expect(after).toContain('cordis_inspect')
+      // ...and the previous orchestrator filter (which denied it) was lifted,
+      // while the creator filter still hides the peer family.
+      expect(after).not.toContain('peer_ask')
+    } finally {
+      for (const scope of scopes) await scope.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('applies an operator-defined custom group through the real registry', async () => {
+    const ctx = await setup()
+    try {
+      const appended: Array<{ type: string; data: any }> = []
+      const projected = { attached: null as string[] | null }
+      const session = fakeAgentSession('session-custom')
+      const append = session.append
+      session.append = (type: string, data: Record<string, unknown>) => {
+        const event = append(type, data)
+        appended.push({ type, data })
+        if (type === 'tool-groups/change') projected.attached = data.attached as string[] | null
+        return event
+      }
+      const agent = { id: 'agent-custom', session }
+      const projections = { stateOf: () => ({ attached: projected.attached }) }
+      const settings = {
+        get: (ns: string) => (ns === 'enpoi-orchestration'
+          ? { toolGroups: { groups: { house: { purpose: 'owner tools', members: ['synthetic_ungrouped'] } } } }
+          : undefined),
+      }
+      await ctx.plugin({
+        name: 'tool-groups-custom-probe',
+        inject: ['tools', 'systemPrompt'],
+        apply(probeCtx: any) { apply(probeCtx, { seat: 'orchestrator' }, { projections, settings, log: () => {} }) },
+      } as never)
+
+      // The custom on-demand group owns the previously ungrouped fixture tool:
+      // detached, it is denied like any other on-demand member. The `list`
+      // call drives the plugin's ensure for this agent (no `agent/created`
+      // event exists in this harness).
+      const definition = ctx.tools.get('tool_groups')
+      await definition!.execute({ action: 'list' }, { agent } as never)
+      const base = ctx.tools.schemas(agent).map(tool => tool.name)
+      expect(base).not.toContain('synthetic_ungrouped')
+
+      const attached = await definition!.execute({ action: 'attach', group: 'house' }, { agent } as never) as { ok: boolean }
+      expect(attached.ok).toBe(true)
+      expect(appended.at(-1)).toEqual({ type: 'tool-groups/change', data: { attached: ['house'] } })
+
+      ctx.emit('session/event', agent.session as never, { type: 'turn/end', data: { turn: 1 }, seq: agent.session.seq } as never)
+      expect(ctx.tools.schemas(agent).map(tool => tool.name)).toContain('synthetic_ungrouped')
     } finally {
       await ctx.fiber.dispose()
     }
@@ -153,15 +283,16 @@ describe('real composition: per-action meta-tool policy ordering', () => {
         inject: ['tools', 'systemPrompt'],
         apply(probeCtx: any) { apply(probeCtx, { seat: 'orchestrator' }, { projections, settings, log: () => {} }) },
       } as never)
+      const session = fakeAgentSession('session-policy')
+      session.append = () => ({ type: 'noop', data: {}, seq: session.seq })
       const agent = {
         id: 'agent-policy',
         session: {
-          id: 'session-policy',
-          append: () => {},
+          ...session,
           ownEvents: () => [{ type: 'subagent/descriptor', data: { label: 'roundtable seat: pragmatist' } }],
         },
       }
-      const call = (callId: string, args: Record<string, unknown>) => ctx.tools.execute({
+      const call = (callId: string, args: Record<string, unknown>) => executeModelToolFixture(ctx, {
         signal: new AbortController().signal,
         callId: callId as never,
         name: 'tool_groups',

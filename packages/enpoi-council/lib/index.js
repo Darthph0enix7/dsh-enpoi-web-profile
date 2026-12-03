@@ -57,9 +57,8 @@ import { Remote, TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
 import { readOrchestrationDocument as readOrchestrationDocument2 } from "dsh-enpoi-contracts";
 
 // src/core/fiber.ts
-import { queueHostSubagentPrompt } from "@deepseek-ai/dsh-subagent/internal";
 import { getBriefService } from "dsh-enpoi-context-keeper";
-import { readOrchestrationDocument } from "dsh-enpoi-contracts";
+import { configuredRoleToolDenies, readOrchestrationDocument } from "dsh-enpoi-contracts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -69,7 +68,9 @@ function councilDiag(msg) {
     fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
     fs.appendFileSync(LOG_FILE, `[${(/* @__PURE__ */ new Date()).toISOString()}] ${msg}
 `);
-  } catch {
+    return true;
+  } catch (error62) {
+    return false;
   }
 }
 var BRIEF_WAIT_MS = 4e3;
@@ -120,7 +121,14 @@ function estimateTokens(text) {
   return Math.ceil(text.length / 4);
 }
 var COUNCIL_DENIED_TOOLS = [
+  // Control-plane of the parent fleet never belongs to a deliberating seat.
+  // Upstream's one-row `tool-subagent-control` registers all four names, so
+  // naming only `send_message` (the fork's pre-merge denial) let `list_agents`
+  // and `interrupt_agent` leak into every council catalog after the merge.
   "send_message",
+  "wait_agent",
+  "interrupt_agent",
+  "list_agents",
   "oracle_review",
   "dispatch_task",
   "subagent",
@@ -165,11 +173,40 @@ var COUNCIL_DENIED_TOOLS = [
   // advertise pass turns reviewer-aware; a council seat's protocol is
   // deliberation, not workspace test execution.
   "plugin_manager",
-  "cordis_inspect_list",
-  "cordis_inspect_query",
-  "review_run"
+  "cordis_inspect",
+  "review_run",
+  // Root-session-only instrumentation and Team board controls: a council seat
+  // deliberates on the shared board/prompt, never on the operator's diagnostics
+  // card or another session's Team tasks.
+  "fast_report",
+  "team_task_create",
+  "team_task_get",
+  "team_task_list",
+  "team_task_update",
+  // Session/global tooling and review cards are root-session surfaces: a
+  // council seat must not re-shape its own catalog (the tool_groups meta-tool
+  // would let it attach peer/debug) or emit conversation cards.
+  "tool_groups",
+  "present",
+  // External MCP capabilities are not part of the deliberation protocol.
+  "mcp",
+  "list_mcp_resources",
+  "list_mcp_resource_templates",
+  "read_mcp_resource"
 ];
-var RETRIEVAL_TOOLS = ["read", "glob", "grep", "read_image", "web_search"];
+var WEB_RESEARCH_TOOLS = [
+  "web_search",
+  "web_fetch",
+  "custom_research-fetch",
+  "custom_research-verify"
+];
+var RETRIEVAL_TOOLS = [
+  "read",
+  "glob",
+  "grep",
+  "read_image",
+  ...WEB_RESEARCH_TOOLS
+];
 var COUNCIL_KEPT_TOOLS = [
   "whiteboard_read",
   "whiteboard_write",
@@ -177,9 +214,10 @@ var COUNCIL_KEPT_TOOLS = [
   "whiteboard_unpin"
 ];
 var isKeptTool = (name2) => COUNCIL_KEPT_TOOLS.includes(name2);
-var DEBATER_DENIED_TOOLS = [...COUNCIL_DENIED_TOOLS, ...RETRIEVAL_TOOLS, "bash"].filter((name2) => !isKeptTool(name2));
-function councilDenyList(registeredCouncilTools) {
-  return [.../* @__PURE__ */ new Set([...DEBATER_DENIED_TOOLS, ...registeredCouncilTools.filter((id) => id !== "roundtable" && id !== "chorus")])].filter((name2) => !isKeptTool(name2));
+var DEBATER_DENIED_TOOLS = [...COUNCIL_DENIED_TOOLS, "bash"].filter((name2) => !isKeptTool(name2));
+function councilDenyList(registeredCouncilTools, options = {}) {
+  const base = options.retrieval === false ? [...DEBATER_DENIED_TOOLS, ...RETRIEVAL_TOOLS] : DEBATER_DENIED_TOOLS;
+  return [.../* @__PURE__ */ new Set([...base, ...registeredCouncilTools.filter((id) => id !== "roundtable" && id !== "chorus")])].filter((name2) => !isKeptTool(name2));
 }
 var BROKER_KEPT_TOOLS = [...RETRIEVAL_TOOLS];
 function resolveChainSnapshot(ctx, id) {
@@ -264,55 +302,56 @@ function resolvePersonaModel(ctx, persona) {
 }
 async function startSeatFiber(ctx, parent, opts, signal) {
   const personaModel = opts.model ?? resolvePersonaModel(ctx, opts.seatId);
-  const started = await ctx.subagents.startContinuable({
+  const roleDenies = configuredRoleToolDenies(
+    readOrchestrationDocument(ctx.get("settings")),
+    opts.seatId
+  );
+  const denyTools = [.../* @__PURE__ */ new Set([...opts.denyTools, ...roleDenies])];
+  const started = await ctx.subagents.startActivation({
     provider: "spawn",
     label: opts.label,
     quiet: true,
-    request: {
-      prompt: [{ type: "text", text: opts.initialPrompt }],
-      parent,
-      persona: opts.persona,
-      quiet: true,
-      toolFilter: opts.denyTools.length > 0 ? { deny: [...opts.denyTools] } : void 0,
-      ...personaModel !== void 0 ? {
-        agentOptions: {
-          provider: personaModel.provider,
-          model: personaModel.model,
-          ...opts.chainId !== void 0 ? { chain: opts.chainId } : {}
-        }
-      } : {}
-    },
+    delivery: "caller",
+    prompt: [{ type: "text", text: opts.initialPrompt }],
+    parent,
+    persona: opts.persona,
+    toolFilter: denyTools.length > 0 ? { deny: denyTools } : void 0,
+    ...personaModel !== void 0 ? {
+      agentOptions: {
+        provider: personaModel.provider,
+        model: personaModel.model,
+        ...opts.chainId !== void 0 ? { chain: opts.chainId } : {}
+      }
+    } : {},
     signal
   });
-  if (!started.childId || started.childId === "null" || !String(started.childId).includes("-")) {
-    throw new Error(`council seat spawn returned an invalid child id for ${opts.seatId}: ${String(started.childId)}`);
-  }
-  return { seatId: opts.seatId, label: opts.label, childId: started.childId, isOffline: false, totalTokens: 0 };
+  return { seatId: opts.seatId, label: opts.label, childId: started.childId, totalTokens: 0 };
 }
 async function followupSeatFiber(ctx, parent, fiber, promptText, signal, timeoutMs = 3e4) {
-  let timer;
+  const deadline = new AbortController();
+  const deliverySignal = AbortSignal.any([signal, deadline.signal]);
+  deliverySignal.throwIfAborted();
+  const { promise: cancelled, reject } = Promise.withResolvers();
+  const onAbort = () => reject(deliverySignal.reason);
+  deliverySignal.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => {
+    deadline.abort(new Error(`council followup to ${fiber.seatId} (${fiber.childId}) timed out after ${timeoutMs}ms \u2014 child activation lock stuck`));
+  }, timeoutMs);
   try {
     await Promise.race([
-      queueHostSubagentPrompt(
-        ctx.subagents,
+      cancelled,
+      // Deliver the next seat prompt as the turn input: an idle seat wakes for
+      // its own turn, a running seat consumes it at the nearest step boundary.
+      ctx.subagents.sendMessage(
         parent,
         fiber.childId,
         [{ type: "text", text: promptText }],
-        { kind: "user" },
-        signal
-      ),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`council followup to ${fiber.seatId} (${fiber.childId}) timed out after ${timeoutMs}ms \u2014 child activation lock stuck`));
-        }, timeoutMs);
-        signal.addEventListener("abort", () => {
-          clearTimeout(timer);
-          reject(new Error("council followup aborted"));
-        }, { once: true });
-      })
+        { signal: deliverySignal }
+      )
     ]);
   } finally {
-    if (timer !== void 0) clearTimeout(timer);
+    clearTimeout(timer);
+    deliverySignal.removeEventListener("abort", onAbort);
   }
 }
 async function waitForSeatTurn(ctx, childId, signal, timeoutMs = 9e4) {
@@ -417,15 +456,18 @@ async function waitForSeatTurnDetailed(ctx, childId, signal, timeoutMs = 9e4) {
     signal.removeEventListener("abort", onAbort);
   }
 }
-async function disposeSeatFibers(ctx, fibers) {
-  for (const fiber of fibers) {
-    if (!fiber.childId) continue;
-    try {
-      const sessionStore = ctx.get("sessions");
-      if (sessionStore !== void 0) {
-        await sessionStore.delete(fiber.childId);
+async function disposeSeatFibers(ctx, parent, fibers) {
+  const childIds = fibers.map((fiber) => fiber.childId);
+  if (childIds.length === 0) return;
+  try {
+    await ctx.subagents.drainContinuableChildren(parent, childIds);
+  } catch (error62) {
+    const message = `seat release failed for parent ${parent.session.id}, children ${childIds.join(", ")}: ${String(error62)}`;
+    if (!councilDiag(message)) {
+      try {
+        ctx.logger.warn(message);
+      } catch (logError) {
       }
-    } catch {
     }
   }
 }
@@ -20614,7 +20656,7 @@ var BROKER_PERSONA = [
   "SHEET 2",
   "...",
   'Never speculate. If an answer is not findable, its FACTS say "NOT FINDABLE" and the CITATION shows the closest place you looked.',
-  "The run_code tool is non-functional in this deployment \u2014 never call it."
+  "If run_code is present, it executes code under the configured sandbox; it is not a tool-only sandbox or a bypass for the council\u2019s evidence workflow."
 ].join("\n");
 function isExternalTarget(target) {
   return /\b(web|http|npm|docs?|library|libraries|package|registry|external|api)\b/i.test(target);
@@ -20643,7 +20685,7 @@ async function serviceEvidenceQueue(ctx, parent, queue, vault, epoch, signal, ti
       // the shared whiteboard survives every tier (COUNCIL_KEPT_TOOLS).
       denyTools: COUNCIL_DENIED_TOOLS.filter((t) => !BROKER_KEPT_TOOLS.includes(t)).filter((t) => !COUNCIL_KEPT_TOOLS.includes(t))
     }, signal);
-    const text = await waitForSeatTurn(ctx, fiber.childId, signal, timeoutMs);
+    const text = await waitForSeatTurn(ctx, fiber.childId, signal, waitMs);
     const parsed = parseFactSheets(text);
     const excerpt = clip(text.replace(/\s+/g, " ").trim(), 140);
     let committed = 0;
@@ -20687,12 +20729,7 @@ CONFIDENCE: ${sheet.confidence}`,
     councilDiag(`[broker] batch FAILED: ${msg}`);
     return { sheets: 0, errors, missed, excess: [], retrievedBy };
   } finally {
-    if (fiber !== void 0) {
-      try {
-        await disposeSeatFibers(ctx, [fiber]);
-      } catch {
-      }
-    }
+    if (fiber !== void 0) await disposeSeatFibers(ctx, parent, [fiber]);
   }
 }
 function clip(text, max) {
@@ -21004,19 +21041,14 @@ ${input2.roundTranscript}`,
       persona: REFEREE_SYSTEM_BASE,
       initialPrompt: prompt,
       denyTools: DEBATER_DENIED_TOOLS
-      // referee sees no retrieval tools — ledger + transcript only
+      // read-only research stays; no shell — ledger + transcript first
     }, signal);
     const text = await waitForSeatTurn(ctx, fiber.childId, signal, timeoutMs);
     const output2 = parseRefereeOutput(text, input2.spec);
     const applied = applyRefereeOutput(output2, ledger, input2, input2.spec, input2.roundTranscript);
     return { output: output2, applied };
   } finally {
-    if (fiber !== void 0) {
-      try {
-        await disposeSeatFibers(ctx, [fiber]);
-      } catch {
-      }
-    }
+    if (fiber !== void 0) await disposeSeatFibers(ctx, parent, [fiber]);
   }
 }
 function parseRefereeOutput(text, spec) {
@@ -21297,7 +21329,7 @@ ${spec.scopeContract}` : "",
       spec.opening === "blind" ? "BLIND FORMULATION: You are formulating INDEPENDENTLY \u2014 you cannot see the other seats. State your position in your own voice." : "",
       spec.forestMode ? "Propose ideas as SPROUT: <title> | <rationale> lines (one per idea)." : spec.ledgerKinds.some((k) => k.kind === "crux") ? "Where you identify a decisive point of disagreement, add a PROPOSE_CRUX: <assertion> line." : "",
       "If you need ground truth from the codebase or the web, add NEED_EVIDENCE(target: <area>, question: <what to verify>) lines. Evidence arrives at the next epoch boundary \u2014 conclude your arguments conditionally.",
-      "IMPORTANT: this council provides NO shell and NO file tools (run_code is non-functional; bash/read/grep/glob are denied). Never attempt commands or file reads \u2014 argue directly, or request facts with NEED_EVIDENCE.",
+      "IMPORTANT: this council provides NO shell and NO file tools (bash/read/grep/glob are denied). If run_code is present, it executes code under the configured sandbox; it is not a tool-only sandbox or a bypass for the council\u2019s evidence workflow. Request evidence with NEED_EVIDENCE.",
       "PROTOCOL LINE FORMATS (the council parses these mechanically \u2014 always exactly these, one line each, no markdown, no headings around them):",
       "  NEED_EVIDENCE(target: <area>, question: <what to verify>)",
       "  PROPOSE_CRUX: <assertion>",
@@ -21396,10 +21428,10 @@ ${t.text.slice(0, MAX_SEAT_OUTPUT_CHARS)}`).join("\n\n"),
       const round = await generateParallel(ctx, parent, spec, {
         // Cumulative epistemic package per seat (amendment #4): a standby
         // re-entrant receives EVERY vault fact added since it was last active.
-        promptBuilder: (seat) => {
-          const seatVault = vault.since(lastActive.get(seat.id) ?? 0);
+        promptBuilder: (seatId) => {
+          const seatVault = vault.since(lastActive.get(seatId) ?? 0);
           return [
-            seatPersona(spec, seat),
+            seatPersona(spec, seatId),
             `EPOCH ${epoch}${isChallenge ? " \u2014 FINAL CHALLENGE" : ""}`,
             `QUERY: ${query}`,
             briefText ? `LIVING BRIEF:
@@ -21410,10 +21442,10 @@ ${spec.scopeContract}` : "",
 ${ledgerText}`,
             seatVault.length > 0 ? `EVIDENCE (new since you last sat):
 ${vault.render(seatVault)}` : "",
-            directives[seat.id] ? `REFEREE DIRECTIVE TO YOU:
-${directives[seat.id]}` : "",
+            directives[seatId] ? `REFEREE DIRECTIVE TO YOU:
+${directives[seatId]}` : "",
             isChallenge ? "The deliberation has stabilized. State your strongest UNADDRESSED fatal flaw \u2014 with evidence \u2014 or emit CONCUR [entry-id] WITH <seat> to concede. Nothing else." : buildEpochInstructions(spec),
-            "NEED_EVIDENCE(target: <area>, question: <what to verify>) lines request facts for the next epoch boundary. This council has no shell and no file tools (run_code, bash, read/grep/glob are all denied here) \u2014 never attempt them.",
+            "NEED_EVIDENCE(target: <area>, question: <what to verify>) lines request facts for the next epoch boundary. bash/read/grep/glob are denied here. If run_code is present, it executes code under the configured sandbox; it is not a tool-only sandbox or a bypass for the council\u2019s evidence workflow. Request evidence with NEED_EVIDENCE.",
             "PROTOCOL LINE FORMATS (mechanically parsed \u2014 one line each, exactly): NEED_EVIDENCE(target: <area>, question: <what>) and PROPOSE_CRUX: <assertion>. Never reformat or decorate them \u2014 variants are dropped."
           ].filter(Boolean).join("\n\n");
         },
@@ -21613,10 +21645,7 @@ ${t.text.slice(0, MAX_SEAT_OUTPUT_CHARS)}`).join("\n\n");
       audit
     };
   } finally {
-    try {
-      await disposeSeatFibers(ctx, [...fibers.values()]);
-    } catch {
-    }
+    await disposeSeatFibers(ctx, parent, [...fibers.values()]);
   }
 }
 function seatPersona(spec, seatId) {
@@ -21662,10 +21691,9 @@ function seatDenyList(ctx) {
 }
 async function generateParallel(ctx, parent, spec, args) {
   const denyTools = seatDenyList(ctx);
-  const seats = (args.only ?? spec.seats.map((s) => s.id)).filter((id) => !args.deadSeats.has(id)).map((id) => spec.seats.find((s) => s.id === id)).filter((s) => s !== void 0);
+  const seats = [...new Set(args.only ?? spec.seats.map((s) => s.id))].filter((id) => !args.deadSeats.has(id)).map((id) => spec.seats.find((s) => s.id === id)).filter((s) => s !== void 0);
   const tasks = seats.map(async (seat) => {
     const prompt = args.promptBuilder(seat.id);
-    const existing = args.fibers.get(seat.id);
     let fiber;
     let attempt = 0;
     let lastError = null;
@@ -21675,11 +21703,8 @@ async function generateParallel(ctx, parent, spec, args) {
     while (attempt < maxAttempts) {
       attempt++;
       try {
-        if (existing !== void 0 && existing.isOffline && args.fibers.get(seat.id) === existing) {
-          args.fibers.delete(seat.id);
-        }
         const current = args.fibers.get(seat.id);
-        if (current === void 0 || attempt > 1) {
+        if (current === void 0) {
           const link = seatChain === void 0 ? void 0 : seatChain.links[Math.min(linkIndex, seatChain.links.length - 1)];
           fiber = await startSeatFiber(ctx, parent, {
             seatId: seat.id,
@@ -21721,23 +21746,22 @@ ${next.text}`, truncated: next.truncated };
         lastError = err instanceof Error ? err : new Error(String(err));
         councilDiag(`[epoch ${args.epoch}] seat ${seat.id} attempt ${attempt} failed: ${lastError.message}`);
         if (args.signal.aborted) throw lastError;
+        const abandoned = args.fibers.get(seat.id);
+        if (abandoned !== void 0) {
+          await disposeSeatFibers(ctx, parent, [abandoned]);
+          args.fibers.delete(seat.id);
+        }
         const nextLink = seatChain?.links[linkIndex + 1];
         if (seatChain !== void 0 && nextLink !== void 0) {
           const failed = seatChain.links[Math.min(linkIndex, seatChain.links.length - 1)];
           process.stderr.write(`[model-chain] ${seatChain.id}: link ${linkIndex + 1} (${failed.provider}/${failed.model}) FAILED \u2192 link ${linkIndex + 2} (${nextLink.provider}/${nextLink.model}): ${lastError.message}
 `);
           linkIndex += 1;
-          args.fibers.delete(seat.id);
-          if (attempt >= maxAttempts) break;
-          await new Promise((r) => setTimeout(r, 500));
-          continue;
         }
         if (attempt >= maxAttempts) break;
         await new Promise((r) => setTimeout(r, 500));
       }
     }
-    const fiberState = args.fibers.get(seat.id);
-    if (fiberState !== void 0) fiberState.isOffline = true;
     args.deadSeats.add(seat.id);
     return {
       seatId: seat.id,
@@ -21786,7 +21810,7 @@ ${input2.refereeRecord}` : "",
     "Every required section must carry real content from the ledger, the vault, or the referee record. If a section has nothing to report, say exactly why \u2014 never pad with an empty template.",
     "Output the deliverable document only \u2014 no meta commentary."
   ].filter(Boolean).join("\n\n");
-  const persona = input2.chairTemplate?.systemPrompt ?? `You are the Chair of the ${spec.label} council. You compile the final deliverable from the dispute ledger with zero data loss. You write only the deliverable document. Do not call any tools: you have no shell and no file access, and searching the filesystem for missing data is forbidden \u2014 report what the ledger and vault contain.`;
+  const persona = input2.chairTemplate?.systemPrompt ?? `You are the Chair of the ${spec.label} council. You compile the final deliverable from the dispute ledger with zero data loss. You write only the deliverable document. You have no shell and cannot edit files; do not hunt the filesystem for missing data \u2014 report what the ledger and vault contain. A read-only lookup is allowed only when a specific cited fact is genuinely needed.`;
   const prompt = input2.chairTemplate === void 0 ? defaultPrompt : fillChairTemplate(input2.chairTemplate.userPromptTemplate, {
     label: spec.label,
     query: input2.query,
@@ -21814,12 +21838,7 @@ ${input2.refereeRecord}` : "",
     }
     return { text: chairTurn.text, tokens: estimateTokens(chairTurn.text) };
   } finally {
-    if (fiber !== void 0) {
-      try {
-        await disposeSeatFibers(ctx, [fiber]);
-      } catch {
-      }
-    }
+    if (fiber !== void 0) await disposeSeatFibers(ctx, parent, [fiber]);
   }
 }
 function fillChairTemplate(template, vars) {

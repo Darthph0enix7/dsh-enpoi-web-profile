@@ -19,6 +19,7 @@ import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type { ContextFormed, GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { hasOpenTurn } from '@deepseek-ai/dsh-user-approval'
+import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -27,6 +28,7 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 import Schema from '@deepseek-ai/schemastery'
+import { RUN_CODE_NAME } from '@deepseek-ai/dsh-tools'
 import { readOrchestrationDocument, type SettingsDocumentReader } from 'dsh-enpoi-contracts'
 import type { CapabilitiesState } from './types'
 import { KNOWN_CAPABILITIES, PROTECTED_CAPABILITIES } from './types'
@@ -35,7 +37,7 @@ import { filterSkillCatalogMessages } from './catalog'
 import { evaluateToolCall } from './enforcement'
 import {
   resolvePolicy, grantProposalFor, grantProposalForOutcome, standingGrantRecord, agentRoleOf, reviewerSeatOf, mcpServerNameOf, mcpPolicyRemovalOps,
-  SHIPPED_TOOL_DEFAULTS, SHIPPED_BASH_PATTERNS, advertisedToolNames, isFullAccessMode, FULL_ACCESS_ASK_REASON, REVIEW_RUN_TOOL, seatToolDenyFor,
+  SHIPPED_TOOL_DEFAULTS, SHIPPED_BASH_PATTERNS, isFullAccessMode, FULL_ACCESS_ASK_REASON, REVIEW_RUN_TOOL, seatToolDenyFor,
   type AgentLike, type PermissionPolicyConfig, type GrantProposal, type StandingGrant,
 } from './policy'
 import { canFenceMcpWrites, type McpCatalogSettings, type SettingsPathOp } from './mcp-tools'
@@ -51,21 +53,29 @@ import {
   type CapabilityOverrideKind, type CapabilityOverrideRecord,
 } from './capability-overrides'
 import { stripUnavailableToolGuidance } from './prompt-honesty'
+import { surfaceDenySet } from './surface'
 import { installSearchNudge } from './search-nudge'
 import { installReviewRunTool } from './review-run'
 import { createApprovalParkJournal } from './approval-parks'
 import {
   ChildApprovalForwarder, FORWARDED_ASK_MARKER, delegatedChildOf, forwardedApprovalsSeam,
-  type ApprovalOutcome, type ChildAgentLike, type ModelRecommendation, type ParentRailQuery,
+  type ApprovalOutcome, type ChildAgentLike, type ModelRecommendation, type ParentAskQuery, type ParentRailQuery,
   type RecommendationQuery, type RootAskQuery, type RootHandle, type RootMode,
 } from './forwarding'
 import { requestRecommendation, RECOMMENDATION_TIMEOUT_MS } from './recommendation'
+import { classifySessionAuthority, type SessionAuthorityHeader } from './session-authority'
+import {
+  COMPRESSOR_RETRIEVE_DENIAL,
+  COMPRESSOR_RETRIEVE_TOOL,
+  createCompressorOwnershipStore,
+  evaluateCompressorRetrieve,
+  installCompressorOwnership,
+  type CompressorSessionLike,
+  type LineageLookup,
+} from './compressor-ownership'
 
 /** Last published catalog entry names per session (dedupe of no-op updates). */
 const publishedCatalog = new Map<string, string>()
-
-/** Last logged on-demand surface signature (dedupe of repeated assemble passes). */
-let lastOnDemandSurfaceSignature: string | undefined
 
 export const name = 'enpoi-capabilities'
 export const inject = ['tools', 'systemPrompt', 'settings', 'timer']
@@ -95,6 +105,13 @@ export interface OrchestrationMcpServer {
   headers?: Record<string, string>
   toolCallTimeoutMs?: number
   apiKeyEnv?: string
+  /**
+   * True for a server owned by the upstream `mcp-manager` (Settings → MCP,
+   * `ctx.mcpManager`) rather than this fork's catalog. Its lifecycle belongs
+   * to the manager, so the capability guard treats it as always mounted and
+   * never tries to spawn a second client for it.
+   */
+  managed?: boolean
   /**
    * `on-demand` servers are never auto-mounted: the agent mounts them for its
    * session with the `mcp` tool (or a skill's `mcp:` hint). Absent = always-on
@@ -140,10 +157,18 @@ export interface OrchestrationConfig {
   permissions: Volatile<PermissionPolicyConfig>
   /** Pinned whiteboard store (doc 66 §3c / doc 67 §B). */
   whiteboard: Volatile<Record<string, unknown>>
-  /** Tool-group overrides (doc 80): per-group `enabled`, per-seat `preAttach`. */
+  /** Tool-group overrides (doc 80): per-group `enabled`/`members`/`mode`/`seats`,
+   * operator-defined custom groups, and per-seat `preAttach`. */
   toolGroups: Volatile<Record<string, unknown>>
   /** Operator-authored command tools (enpoi-custom-tools): id → record. */
   customTools: Volatile<Array<Record<string, unknown>>>
+  /**
+   * Merge-mode edits over the compiled child tool lists (tool-subagent):
+   * `roles.<id>.{add,remove}` over a role's built-in allowlist,
+   * `sharedDeny`/`sharedKeep` over the shared floor. Declared so the namespace
+   * contract admits the key; the delegation tool owns the vocabulary.
+   */
+  extendBuiltins: Volatile<Record<string, unknown>>
   /**
    * Per-seat execution deny lists (tool names a seat may not CALL while the
    * tool stays advertised for prompt-prefix cache neutrality). A seat key
@@ -182,7 +207,8 @@ export const OrchestrationSettingsSchema = Schema.object({
   // runtime-context snapshot. Declared so the namespace contract admits the
   // key rather than relying on unknown-key survival.
   whiteboard: live(Schema.dict(Schema.any()).default({})),
-  // Tool-group overrides (doc 80): `groups.<id>.enabled` and
+  // Tool-group overrides (doc 80): `groups.<id>.{enabled,members,mode,seats}`
+  // — an id outside the shipped set defines a custom group — and
   // `seats.<seat>.preAttach`. Declared so the namespace contract admits the
   // key; the shipped group catalog lives in dsh-enpoi-tool-groups.
   toolGroups: live(Schema.dict(Schema.any()).default({})),
@@ -190,6 +216,11 @@ export const OrchestrationSettingsSchema = Schema.object({
   // { id, name, description, params, command } records. Declared so the
   // namespace contract admits the key; the runtime plugin owns the vocabulary.
   customTools: live(Schema.array(Schema.any()).default([])),
+  // Merge-mode edits over the compiled child tool lists (tool-subagent):
+  // `roles.<id>.{add,remove}` over a role's built-in allowlist and
+  // `sharedDeny`/`sharedKeep` over the shared floor. Declared so the namespace
+  // contract admits the key rather than relying on unknown-key survival.
+  extendBuiltins: live(Schema.dict(Schema.any()).default({})),
   // Per-seat execution deny lists (tool names a seat may not CALL). Declared so
   // the namespace contract admits the key; the shipped defaults live in
   // `policy.ts` (`SHIPPED_SEAT_TOOL_DENY`) and a seat key here replaces one.
@@ -295,6 +326,23 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
     }
   }).catch(() => {})
 
+  // 0c. Compressor locator ownership (C-01): dsh-compressor stores originals in a
+  //     shared content-addressed directory under $DSH_HOME/dsh-compressor/<hash>.
+  //     Record originating session lineage on every emitted locator and enforce
+  //     caller-lineage ownership at both pre-execute and the monotonic guard.
+  const compressorOwnership = createCompressorOwnershipStore()
+  const compressorLineageLookup: LineageLookup = {
+    sessionById: (sessionId: string) => {
+      const agents = ctx.get('agents') as { get?: (id: string) => { session?: CompressorSessionLike } | undefined } | undefined
+      const fromAgent = agents?.get?.(sessionId)?.session
+      if (fromAgent !== undefined) return fromAgent
+      const sessions = ctx.get('sessions') as { get?: (id: string) => CompressorSessionLike | undefined } | undefined
+      return sessions?.get?.(sessionId)
+    },
+  }
+  const disposeCompressorOwnership = installCompressorOwnership(ctx, compressorOwnership, compressorLineageLookup)
+  ctx.effect(() => disposeCompressorOwnership, 'enpoi-capabilities: compressor ownership')
+
   // 1. Invariant B1: Monotonic pre-dispatch tool execution guard. The session
   // level is authoritative (defaults ⊕ its overrides) and a server pulled into
   // that session's MCP world stays callable even when the master switch is off.
@@ -310,14 +358,18 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
     if (!decision.allowed) {
       return decision.syntheticResult ?? `[CAPABILITY_DISABLED] Tool '${exec.name}' is disabled by operator preference.`
     }
+    const compressorDenial = evaluateCompressorRetrieve(exec, compressorOwnership, compressorLineageLookup)
+    if (compressorDenial !== undefined) {
+      return compressorDenial
+    }
     return undefined
   })
   ctx.effect(() => disposeGuard, 'enpoi-capabilities: tool guard')
 
   /**
    * Late-bound session-mount accessor: the mcp-client import block owns the
-   * machinery, while the assemble filter and the pre-execute listener (both
-   * registered synchronously) read it lazily.
+   * machinery, while the per-step surface restriction and the pre-execute
+   * listener (both registered synchronously) read it lazily.
    */
   let sessionMountsAccess: {
     catalog: () => Record<string, McpServerRecord>
@@ -403,93 +455,213 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
     return effectiveCapabilitiesState(defaults, readOverrides(session as OverrideSessionLike))
   }
 
-  // 1b. Invariant B1b: Disabled tools are STRIPPED from the model-facing tool
-  // schema entirely (zero token cost, no instruction-following risk). The
-  // system-prompt/assemble waterfall carries the assembled tool list; we
-  // filter out every disabled tool (minus the I15 protected set) so the model
-  // never sees the schema, never attempts the call, and never wastes tokens.
-  // 1c. Same surface, approval honesty: a tool whose effective policy resolves
-  // `deny` can never run in ANY mode (denies terminate in resolvePolicy and are
-  // never cardable), so it is absent from the advertised surface — never shown
-  // and then refused. An `ask` stays visible: it is answerable by the human
-  // card, by the parent for a forwarded child ask, or by the session's own
-  // Full-access mode. The B1 guard stays as the execution-time backstop for
-  // in-flight turns.
-  // 1d. Same surface, prompt honesty: the wire list and the prompt TEXT stay in
-  // lockstep — a section may only name a tool the final surface advertises
-  // (the stale `job_output` guidance that burned a council debater four calls).
-  const disposeAssemble = ctx.on('system-prompt/assemble', (async (_assembly: unknown, context: unknown, next: () => Promise<unknown>) => {
-    const assembled = (await next()) as {
-      tools?: Array<{ name: string }>
-      sections?: Array<{ name: string; order: number; text: string; interpolate?: boolean }>
+  // 1b. Invariant B1b/B1c: the model-facing tool surface is upstream's per-step
+  // selection — `Agent.preStep` resolves `tools.resolve({ agent, ... })` from
+  // `ToolsService.view(agent).visible`, which applies every `tools.restrict()`
+  // along the agent scope chain. `PromptPresentation` no longer carries a tool
+  // list, so the old assemble-pass schema strip is a silent no-op. We register
+  // the effective deny set as a LIVE SCOPED RESTRICTION on each agent instead:
+  // the view is recomputed on every step, so a refresh is only needed when the
+  // session's inputs change (capability overrides, settings, MCP world, role,
+  // sandbox mode). Guarantees restored:
+  //   - capability-disabled tools (minus the I15 PROTECTED set) are restricted
+  //     away, so the model never sees a schema it cannot run;
+  //   - a tool whose effective policy resolves `deny` can never run in ANY
+  //     mode (denies terminate in resolvePolicy and are never cardable), so it
+  //     is absent from the advertised surface — never shown and then refused.
+  //     An `ask` stays visible: it is answerable by the human card, by the
+  //     parent for a forwarded child ask, or by the session's own Full-access
+  //     mode;
+  //   - the seat/role deny (`SHIPPED_SEAT_TOOL_DENY`) and the read-only veto
+  //     list (incl. the mutating `peer_*` controls) are restricted away;
+  //   - tools of an MCP server outside the session's world are restricted away
+  //     (a switched-off server the session did not pull in is invisible).
+  // Execution keeps the same guarantees (B1 guard + tools/pre-execute), and
+  // nested `run_code` subcalls resolve through the same step admission.
+  // The creator-seat tool GROUP attach rule stays where it lives: the group is
+  // attached for the creator seat only, and this restriction adds the matching
+  // execution veto for the other seats without changing the attach surface.
+
+  /** A live agent as the surface installer reads it (structural). */
+  type SurfaceAgentLike = AgentLike & {
+    id?: string
+    ctx?: { tools?: { restrict?: (filter: { deny: string[] }) => () => void } }
+    session?: { id?: string }
+  }
+
+  /** One installed restriction and the signature that produced it. */
+  const surfaceRestrictions = new Map<string, { dispose: () => void; signature: string }>()
+
+  /** Re-entry guard: installing a restriction emits `tools/change`. */
+  let surfaceRefreshActive = false
+
+  /** Every globally registered tool name (the policy universe). */
+  function surfaceUniverse(): string[] {
+    try {
+      return ctx.tools.definitions().map(tool => tool.name)
+    } catch {
+      return []
     }
-    if (!Array.isArray(assembled.tools)) return assembled
-    const scopeForCaps = (context as { scope?: { session?: { id?: string } } } | undefined)?.scope
-    const state = effectiveStateFor(scopeForCaps?.session)
-    const disabled = new Set(
-      Object.entries(state.tools)
-        .filter(([id, enabled]) => !enabled && !PROTECTED_CAPABILITIES.has(id))
-        .map(([id]) => id),
-    )
-    let kept = disabled.size === 0 ? assembled.tools : assembled.tools.filter(tool => !disabled.has(tool.name))
-    const scope = (context as { scope?: AgentLike & { session?: { id?: string } } } | undefined)?.scope
-    // 1e. Approval-mode honesty, both directions (the corrected model,
-    // 2026-09-28): a tool whose effective policy resolves `deny` can never run
-    // — the executor hard-denies every call — so it is absent from every
-    // advertised surface (hide, never show-then-refuse). An `ask` stays
-    // visible because it is answerable: the human card, the forwarded child
-    // path, or the session's own Full-access mode. The B1 guard stays as the
-    // execution-time backstop for in-flight turns.
-    const advertise = new Set(advertisedToolNames(kept.map(tool => tool.name), readApprovalPolicy(scope)?.policy, {
-      agent: askingAgentOf({ agent: scope }),
-      config: readPermissionConfig(),
-      sandboxMode: readSandboxMode(scope),
-      mcpServerNames: readMcpServerNames() ?? [],
-    }))
-    if (advertise.size < kept.length) kept = kept.filter(tool => advertise.has(tool.name))
-    // 1f. MCP honesty: a server's tools are absent from a session unless the
-    // server is in that session's MCP world — the default world (master-on
-    // always-on) or a pull (skill `mcp:` hint, explicit mount, session switch).
-    // A switched-off server the session has not pulled in is therefore absent
-    // from its surface ("the agent doesn't even see it"). Model-visible ⟺ in
-    // world ⟺ logged: the drop is announced once per surface signature.
-    const scopeSession = (scope as { session?: { id?: string } } | undefined)?.session
-    if (sessionMountsAccess !== undefined && scopeSession !== undefined && typeof scopeSession.id === 'string') {
-      const world = sessionMountsAccess.world(scopeSession as { id: string })
-      const hidden = new Set(
+  }
+
+  /**
+   * The deny set that must hold for one agent: capability toggles, effective
+   * policy deny, seat/role deny, the read-only veto, and the MCP world.
+   * @param agent - the live agent whose surface is being derived.
+   * @returns sorted tool names to remove from this agent's model surface.
+   */
+  function computeSurfaceDeny(agent: SurfaceAgentLike): string[] {
+    const session = agent.session
+    let mcpHiddenServers: Set<string> | undefined
+    if (sessionMountsAccess !== undefined && typeof session?.id === 'string') {
+      const world = sessionMountsAccess.world(session as { id: string })
+      mcpHiddenServers = new Set(
         Object.entries(sessionMountsAccess.catalog())
           .filter(([id]) => !world.has(id))
           .map(([id, def]) => serverNameOf(id, def)),
       )
-      if (hidden.size > 0) {
-        const before = kept.length
-        kept = kept.filter(tool => {
-          const server = mcpServerOfToolName(tool.name)
-          return server === undefined || !hidden.has(server)
-        })
-        if (kept.length !== before) {
-          const signature = `session=${scopeSession.id} hidden=[${[...hidden].join(',')}]`
-          if (signature !== lastOnDemandSurfaceSignature) {
-            lastOnDemandSurfaceSignature = signature
-            process.stderr.write(`[enpoi-capabilities] mcp world surface: ${signature}\n`)
-          }
-        }
+    }
+    return surfaceDenySet({
+      universe: surfaceUniverse(),
+      capabilityTools: effectiveStateFor(session).tools,
+      role: askingAgentOf({ agent }),
+      config: readPermissionConfig(),
+      approvalPolicy: readApprovalPolicy(agent)?.policy,
+      sandboxMode: readSandboxMode(agent),
+      seatToolDenyDocument: readSeatToolDeny(),
+      mcpServerNames: readMcpServerNames() ?? [],
+      ...mcpHiddenServers !== undefined ? { mcpHiddenServers } : {},
+    })
+  }
+
+  /** Refresh one agent's live restriction; a no-op while nothing changed. */
+  function refreshSurfaceRestriction(agent: SurfaceAgentLike): void {
+    if (surfaceRefreshActive) return
+    const id = typeof agent.id === 'string' && agent.id !== '' ? agent.id : agent.session?.id
+    if (typeof id !== 'string' || id === '') return
+    surfaceRefreshActive = true
+    try {
+      const previous = surfaceRestrictions.get(id)
+      let deny: string[]
+      try {
+        deny = computeSurfaceDeny(agent)
+      } catch (error) {
+        process.stderr.write(`[enpoi-capabilities] surface derivation failed for ${id}: ${String(error)}\n`)
+        return
       }
+      const signature = deny.join('\u0000')
+      if (previous?.signature === signature) return
+      if (deny.length === 0) {
+        surfaceRestrictions.delete(id)
+        previous?.dispose()
+        return
+      }
+      const tools = agent.ctx?.tools
+      if (tools?.restrict === undefined) return
+      let dispose: () => void
+      try {
+        dispose = tools.restrict({ deny })
+      } catch (error) {
+        process.stderr.write(`[enpoi-capabilities] surface restriction failed for ${id}: ${String(error)}\n`)
+        return
+      }
+      surfaceRestrictions.set(id, { dispose: () => dispose(), signature })
+      // Install before lifting the previous set so there is never a visible gap.
+      previous?.dispose()
+    } finally {
+      surfaceRefreshActive = false
+    }
+  }
+
+  /** Refresh every live agent's restriction (settings / tool-registry change). */
+  function refreshAllSurfaceRestrictions(): void {
+    const agents = ctx.get('agents') as { list?: () => SurfaceAgentLike[] } | undefined
+    let live: SurfaceAgentLike[]
+    try {
+      live = agents?.list?.() ?? []
+    } catch {
+      return
+    }
+    for (const agent of live) refreshSurfaceRestriction(agent)
+  }
+
+  /** Refresh the live agent owning one session id, when it exists. */
+  function refreshSurfaceForSession(sessionId: unknown): void {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    const agents = ctx.get('agents') as {
+      get?: (id: string) => SurfaceAgentLike | undefined
+      list?: () => SurfaceAgentLike[]
+    } | undefined
+    const agent = agents?.get?.(sessionId) ?? agents?.list?.().find(candidate => candidate.session?.id === sessionId)
+    if (agent !== undefined) refreshSurfaceRestriction(agent)
+  }
+
+  ctx.on('agent/created', ((payload: { agent?: SurfaceAgentLike }) => {
+    if (payload?.agent !== undefined) refreshSurfaceRestriction(payload.agent)
+  }) as (...args: unknown[]) => unknown)
+  // Refresh at every turn boundary: `setPhase(running)` emits before the loop's
+  // first pre-step, so the step's `tools.resolve()` already sees the new set.
+  ctx.on('agent/status', ((payload: { agent?: SurfaceAgentLike; status?: string }) => {
+    if (payload?.status === 'running' && payload.agent !== undefined) refreshSurfaceRestriction(payload.agent)
+  }) as (...args: unknown[]) => unknown)
+  ctx.on('agent/disposed', ((payload: { agent?: SurfaceAgentLike }) => {
+    const id = payload?.agent?.id ?? payload?.agent?.session?.id
+    if (typeof id !== 'string') return
+    const record = surfaceRestrictions.get(id)
+    surfaceRestrictions.delete(id)
+    record?.dispose()
+  }) as (...args: unknown[]) => unknown)
+  // A tool registration/removal or another scope's restriction change can alter
+  // this agent's universe; signatures make the sweep a no-op when nothing moved.
+  ctx.on('tools/change', (() => refreshAllSurfaceRestrictions()) as (...args: unknown[]) => unknown)
+  // Session inputs that feed the surface: capability overrides, MCP mounts,
+  // sandbox mode, and approval policy all re-derive this session's deny set.
+  ctx.on('session/event', ((session: { id?: string }, event: { type?: string }) => {
+    if (event?.type === 'capabilities/overrides'
+      || event?.type === 'mcp/mounts'
+      || event?.type === 'sandbox/mode'
+      || event?.type === 'approval/policy'
+      || event?.type === 'agent-preset/selected') {
+      refreshSurfaceForSession(session?.id)
+    }
+  }) as (...args: unknown[]) => unknown)
+  ctx.on('settings/document-updated', ((ns: unknown) => {
+    if (String(ns) === ORCH_NS) refreshAllSurfaceRestrictions()
+  }) as (...args: unknown[]) => unknown)
+
+  // 1d. Same surface, prompt honesty: a prompt section may only name a tool the
+  // step's final surface advertises (the stale `job_output` guidance that
+  // burned a council debater four calls). The wire list is selected upstream,
+  // so the advertised set comes from the step's resolved admission
+  // (`context.toolSet`) — exactly what the executor described to the model.
+  const disposeAssemble = ctx.on('system-prompt/assemble', (async (_assembly: unknown, context: unknown, next: () => Promise<unknown>) => {
+    const assembled = (await next()) as {
+      sections?: Array<{ name: string; order: number; text: string; interpolate?: boolean }>
+    }
+    if (!Array.isArray(assembled.sections)) return assembled
+    const assembleContext = context as {
+      scope?: AgentLike
+      toolSet?: { view: (scope: unknown) => ReadonlyMap<string, unknown> }
+    } | undefined
+    const scope = assembleContext?.scope
+    let advertised: Set<string>
+    try {
+      const definitions = ctx.tools.definitions(scope as never, assembleContext?.toolSet as never)
+      advertised = new Set(definitions.map(tool => tool.name))
+    } catch {
+      return assembled
     }
     // The mention dictionary is the whole registry, not the surviving list: a
     // section naming a REMOVED tool must be pruned too, and the removed name
-    // only exists in the registry view.
-    const vocabulary = new Set(ctx.tools.schemas().map(tool => tool.name))
-    const advertised = new Set(kept.map(tool => tool.name))
-    const sections = Array.isArray(assembled.sections)
-      ? stripUnavailableToolGuidance(assembled.sections, advertised, vocabulary)
-      : assembled.sections
-    const toolsChanged = kept !== assembled.tools
-    const sectionsChanged = sections !== undefined && sections !== assembled.sections
-    if (!toolsChanged && !sectionsChanged) return assembled
-    return { ...assembled, tools: kept, sections }
+    // only exists in the registry view. A denied presentation transport
+    // (`run_code`) is never a registry entry, so add it explicitly: its own
+    // `tools:ptc-only` guidance must not tell the model to call a vetoed tool.
+    const vocabulary = new Set(ctx.tools.definitions().map(tool => tool.name))
+    if (scope !== undefined && ctx.tools.denies(RUN_CODE_NAME, scope as never)) vocabulary.add(RUN_CODE_NAME)
+    const sections = stripUnavailableToolGuidance(assembled.sections, advertised, vocabulary)
+    return { ...assembled, sections }
   }) as (...args: unknown[]) => unknown)
-  ctx.effect(() => disposeAssemble, 'enpoi-capabilities: tool schema strip')
+  ctx.effect(() => disposeAssemble, 'enpoi-capabilities: prompt-surface honesty')
 
   // 2. MCP mounting (B5): capabilities.mcp[id]===true spawns a live mcp-client
   //     fiber for the server catalog entry (enpoi-orchestration.mcpServers) —
@@ -594,6 +766,9 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
      *   sync (the supervisor keeps retrying in the background).
      */
     async function mountServer(id: string, failOnStartupError = false): Promise<{ ok: boolean; reason: string }> {
+      // An upstream mcp-manager entry is already connected by its own manager,
+      // even if the fork catalog happens to use the same key.
+      if (readManagerServerNames().has(id)) return { ok: true, reason: '' }
       if (mounted.has(id)) return { ok: true, reason: '' }
       if (mountedPending.has(id)) return { ok: false, reason: 'a mount is already in flight' }
       const def = getServerCatalog()[id]
@@ -675,8 +850,24 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
       return mcpWorldOf(getServerCatalog(), masterEnabledServers(), mountedSetOf(session), readOverrides(session).mcp)
     }
 
+    /**
+     * The guard/surface world: the session's fork-catalog world plus every
+     * upstream `mcp-manager` server. The manager owns those entries' lifecycle
+     * (Settings → MCP), so they are always allowed by the world gate; the
+     * permission policy (`mcp__<server>__*` / `mcp__*`) still decides ask/deny.
+     */
+    function guardWorldOf(session: SessionLike | undefined): Set<string> {
+      const world = worldOf(session)
+      for (const name of readManagerServerNames()) world.add(name)
+      return world
+    }
+
     /** Pull one server into one session (connect on first use, then record it). */
     async function mountForSession(session: SessionLike, id: string): Promise<{ ok: boolean; reason: string; toolCount: number }> {
+      if (readManagerServerNames().has(id)) {
+        // Managed by Settings → MCP: already connected and on the surface.
+        return { ok: true, reason: '', toolCount: toolCountOf(serverNameOf(id, undefined)) }
+      }
       const def = getServerCatalog()[id]
       if (def === undefined) return { ok: false, reason: `server "${id}" is not in the catalog`, toolCount: 0 }
       const outcome = await mountServer(id, true)
@@ -698,6 +889,9 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
      * default world and no session holds it; a default-world server keeps it.
      */
     async function unmountForSession(session: SessionLike, id: string): Promise<{ ok: boolean; reason: string }> {
+      if (readManagerServerNames().has(id)) {
+        return { ok: false, reason: `server "${id}" is managed by Settings → MCP; remove it there to stop it` }
+      }
       const def = getServerCatalog()[id]
       if (def === undefined) return { ok: false, reason: `server "${id}" is not in the catalog` }
       const record = readOverrides(session)
@@ -719,7 +913,9 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
      * switched-off, unpulled one marked `disabled`.
      */
     function listMounts(session: SessionLike, agentFacing: boolean): McpMountRow[] {
-      const catalog = getServerCatalog() as Record<string, McpServerRecord>
+      // The guard catalog includes upstream mcp-manager servers; their rows are
+      // synthesized as `managed` by buildMountRows and marked mounted.
+      const catalog = (readMcpCatalogDefs() ?? {}) as Record<string, McpServerRecord>
       const toolNames = (() => {
         try {
           return ((ctx.get('tools') as { schemas?: () => Array<{ name: string }> } | undefined)?.schemas?.() ?? []).map(schema => schema.name)
@@ -771,13 +967,18 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
      * off for this session. Unknown servers stay with the policy ladder.
      */
     function toolDenyReason(session: SessionLike, toolName: string): string {
-      return mcpToolDenyReason(getServerCatalog(), masterEnabledServers(), worldOf(session), toolName)
+      return mcpToolDenyReason(
+        (readMcpCatalogDefs() ?? {}) as Record<string, McpServerRecord>,
+        masterEnabledServers(),
+        guardWorldOf(session),
+        toolName,
+      )
     }
 
     sessionMountsAccess = {
-      catalog: getServerCatalog,
+      catalog: () => readMcpCatalogDefs() ?? {},
       masterEnabled: masterEnabledServers,
-      world: (session: { id?: string } | undefined) => worldOf(session as SessionLike | undefined),
+      world: (session: { id?: string } | undefined) => guardWorldOf(session as SessionLike | undefined),
       toolDenyReason: (session: { id: string }, toolName: string) => toolDenyReason(session as SessionLike, toolName),
       list: (session: { id: string }, agentFacing: boolean) => listMounts(session as SessionLike, agentFacing),
       mount: (session: { id: string }, id: string) => mountForSession(session as SessionLike, id),
@@ -875,16 +1076,20 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
         if (action === 'mount') {
           if (server === '') return { action, server, ok: false, reason: 'mount requires a server id', text: 'mount requires a server id' }
           const outcome = await mountForSession(session, server)
+          const def = getServerCatalog()[server]
+          const prefix = serverNameOf(server, def)
           const text = outcome.ok
-            ? `mounted "${server}" for this session (${String(outcome.toolCount)} tools)`
+            ? `mounted "${server}" for this session (${String(outcome.toolCount)} tools). Its tools are active immediately (e.g. mcp__${prefix}__*). Call "mcp unmount ${server}" when your task is complete.`
             : `could not mount "${server}": ${outcome.reason}`
           return { action, server, ok: outcome.ok, reason: outcome.reason, text }
         }
         if (action === 'unmount') {
           if (server === '') return { action, server, ok: false, reason: 'unmount requires a server id', text: 'unmount requires a server id' }
           const outcome = await unmountForSession(session, server)
+          const def = getServerCatalog()[server]
+          const prefix = serverNameOf(server, def)
           const text = outcome.ok
-            ? `unmounted "${server}" for this session`
+            ? `unmounted "${server}" for this session. Its tools (mcp__${prefix}__*) are deactivated immediately. Do NOT call any tools from "${server}" as they will be rejected.`
             : `could not unmount "${server}": ${outcome.reason}`
           return { action, server, ok: outcome.ok, reason: outcome.reason, text }
         }
@@ -893,6 +1098,30 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
     })
 
     // ── skill hint: `mcp: [server]` frontmatter mounts on load ──────────────
+    async function mountSkillHints(session: SessionLike, skillName: string, agent?: unknown): Promise<string[]> {
+      let hints: string[] = []
+      try {
+        const skills = ctx.get('skills') as
+          | { get?: (name: string, options: Record<string, unknown>) => Promise<{ mcp?: readonly string[] } | undefined> }
+          | undefined
+        const definition = await skills?.get?.(skillName, { scope: agent, cwd: session.header?.cwd })
+        hints = Array.isArray(definition?.mcp) ? [...definition.mcp] : []
+      } catch {
+        return []
+      }
+      if (hints.length === 0) return []
+      const notes: string[] = []
+      for (const server of hints) {
+        const outcome = await mountForSession(session, server)
+        const def = getServerCatalog()[server]
+        const prefix = serverNameOf(server, def)
+        notes.push(outcome.ok
+          ? `[mcp] Auto-mounted MCP server "${server}" (${String(outcome.toolCount)} tools) declared by skill "${skillName}". Its tools (e.g. mcp__${prefix}__*) are ready and callable immediately in this session. Unmount with "mcp unmount ${server}" when your task is complete.`
+          : `[mcp] Could not mount MCP server "${server}" declared by skill "${skillName}": ${outcome.reason}`)
+      }
+      return notes
+    }
+
     ctx.on('tools/post-execute', (async (
       exec: { name: string; arguments?: Record<string, unknown>; agent?: { session?: SessionLike } },
       _result: unknown,
@@ -903,24 +1132,8 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
       const session = exec.agent?.session
       const name = exec.arguments?.name
       if (session === undefined || typeof name !== 'string' || name === '') return downstream
-      let hints: string[] = []
-      try {
-        const skills = ctx.get('skills') as
-          | { get?: (name: string, options: Record<string, unknown>) => Promise<{ mcp?: readonly string[] } | undefined> }
-          | undefined
-        const definition = await skills?.get?.(name, { scope: exec.agent })
-        hints = Array.isArray(definition?.mcp) ? [...definition.mcp] : []
-      } catch {
-        return downstream
-      }
-      if (hints.length === 0) return downstream
-      const notes: string[] = []
-      for (const server of hints) {
-        const outcome = await mountForSession(session, server)
-        notes.push(outcome.ok
-          ? `mcp: mounted "${server}" for this session (${String(outcome.toolCount)} tools)`
-          : `mcp: could not mount "${server}": ${outcome.reason}`)
-      }
+      const notes = await mountSkillHints(session, name, exec.agent)
+      if (notes.length === 0) return downstream
       // The skill tool re-renders its canonical value after post-execute, so a
       // content replacement would be discarded; the note rides as an injected
       // context message instead (model-visible, durable, and honest).
@@ -936,16 +1149,77 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
       }
     }) as (...args: unknown[]) => unknown)
 
+    // ── skill hint: slash command `/<skill>` or `<skill_content>` mounts on turn start ──
+    const SKILL_GESTURE = /(?:^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/g
+    const SKILL_CONTENT_TAG = /<skill_content\s+name=["']([^"']+)["']/g
+
+    ctx.on('agent/pre-step', (async (
+      params: { agent?: { session?: SessionLike }; messages?: Array<{ role?: string; source?: unknown; content?: Array<{ type?: string; text?: string }> }> },
+      next: () => Promise<{ kind: string; messages?: Array<{ role?: string; source?: unknown; content?: Array<{ type?: string; text?: string }> }> }>,
+    ) => {
+      const decision = await next()
+      if (decision?.kind !== 'enter' || !Array.isArray(decision?.messages)) return decision
+      const session = params?.agent?.session
+      if (session === undefined || typeof session.id !== 'string') return decision
+
+      const skillNames = new Set<string>()
+      // Check newly incoming messages for this step (slash command gestures)
+      const incoming = Array.isArray(params?.messages) ? params.messages : []
+      for (const msg of incoming) {
+        const source = msg?.source as { kind?: string; name?: string } | undefined
+        if (source?.kind === 'skill-invocation' && typeof source.name === 'string' && source.name !== '') {
+          skillNames.add(source.name)
+        }
+        if (Array.isArray(msg?.content)) {
+          for (const part of msg.content) {
+            if (part?.type === 'text' && typeof part.text === 'string') {
+              for (const m of part.text.matchAll(SKILL_CONTENT_TAG)) skillNames.add(m[1])
+              if (msg?.role === 'user') {
+                for (const m of part.text.matchAll(SKILL_GESTURE)) skillNames.add(m[1])
+              }
+            }
+          }
+        }
+      }
+
+      // Also check decision.messages for newly injected skill-invocation (from tool-skill pre-step)
+      for (const msg of decision.messages) {
+        const source = msg?.source as { kind?: string; name?: string } | undefined
+        if (source?.kind === 'skill-invocation' && typeof source.name === 'string' && source.name !== '') {
+          skillNames.add(source.name)
+        }
+      }
+
+      if (skillNames.size === 0) return decision
+
+      const allNotes: string[] = []
+      for (const name of skillNames) {
+        const notes = await mountSkillHints(session, name, params.agent)
+        allNotes.push(...notes)
+      }
+
+      if (allNotes.length > 0) {
+        decision.messages.push(createUserMessage({
+          content: [{ type: 'text', text: allNotes.join('\n') }],
+          source: { kind: 'mcp-mounts', form: 'notice', summary: 'mcp skill auto-mount' },
+        }) as never)
+      }
+
+      return decision
+    }) as (...args: unknown[]) => unknown)
+
     // ── doctrine: the mount lifecycle line ──────────────────────────────────
     ctx.systemPrompt.section({
       name: 'mcp:lifecycle',
       order: ctx.systemPrompt.getSectionOrder('MCP_SERVERS'),
       text: [
-        'MCP servers are switched on and off by the operator in the Capabilities center, but that switch sets the DEFAULT world: a switched-off server is absent from your surface until a skill\'s mcp: hint, an explicit mount, or the operator\'s session switch pulls it in for the session.',
-        'Within a session, always-on servers are in the default world and on-demand servers mount on demand (or via a skill hint). A pull made for continuing work stays;',
-        'a one-shot errand unmounts when it is done; when unsure, leave it mounted.',
-        'Nothing auto-connects: a server that failed once stays down until you mount it again.',
-      ].join(' '),
+        '## MCP Tools & Lifecycle',
+        '- On-Demand & Skills: MCP servers with tools (prefixed mcp__<server>__*) are default-off or on-demand. When you or the user invoke a skill with an `mcp: [server]` declaration (e.g. via `/skill-name` or the skill tool), the harness automatically mounts those servers on turn start. Their tools are active and callable immediately. You do NOT need to search files, glob, or read SKILL.md to investigate MCP servers for an invoked skill — they are already mounted and ready.',
+        '- Explicit Mounting: If an unmounted server is needed for a task, call `mcp mount <server>` once, then use its tools. Use `mcp list` to see configured servers.',
+        '- Clean Unmounting: When a one-shot errand is done, call `mcp unmount <server>` as your final cleanup step. For continuing multi-step work, leave it mounted.',
+        '- Immediate Deactivation: Unmounting deactivates that server\'s tools immediately in the runtime. Once unmounted, never attempt to call its mcp__<server>__* tools; they will be rejected with CAPABILITY_DISABLED.',
+        '- Tools vs Resources: Tools (mcp__<server>__*) are direct callable functions. The separate tools list_mcp_resources, list_mcp_resource_templates, and read_mcp_resource are solely for server documentation and resource templates.',
+      ].join('\n'),
     })
 
     async function syncMcpMounts(): Promise<void> {
@@ -1172,16 +1446,64 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
    * capability-disabled check maps a tool-name server segment back to its
    * catalog id — the key `capabilities.mcp[...]` is written under.
    */
+  /**
+   * Server names owned by the upstream `mcp-manager` (Settings → MCP): every
+   * configured and plugin-registered entry. That registry is the source of
+   * truth for manager-added servers; this fork's guard reads it as the allowed
+   * world instead of failing closed on tools it did not configure itself.
+   * @returns the manager's server keys; empty when the service is absent.
+   */
+  function readManagerServerNames(): ReadonlySet<string> {
+    try {
+      const manager = ctx.get('mcpManager') as
+        | {
+          entries?: () => Record<string, unknown> | undefined
+          list?: () => Array<{ name?: unknown }> | undefined
+        }
+        | undefined
+      if (manager === undefined) return new Set()
+      if (typeof manager.entries === 'function') {
+        const entries = manager.entries()
+        if (entries !== null && typeof entries === 'object') return new Set(Object.keys(entries))
+      }
+      if (typeof manager.list === 'function') {
+        const rows = manager.list() ?? []
+        return new Set(rows
+          .map(row => row?.name)
+          .filter((name): name is string => typeof name === 'string' && name !== ''))
+      }
+      return new Set()
+    } catch {
+      return new Set()
+    }
+  }
+
+  /**
+   * The guard's MCP catalog: this fork's `mcpServers` catalog merged with every
+   * upstream `mcp-manager` entry (synthesized as `{serverName: key, managed:
+   * true}`). The mount machinery keeps reading the fork catalog directly, so a
+   * manager-owned server is never spawned twice; only the capability world and
+   * the `mcp list` view learn about it here.
+   */
   function readMcpCatalogDefs(): Record<string, OrchestrationMcpServer> | undefined {
+    let base: Record<string, OrchestrationMcpServer> | undefined
     try {
       const catalog = documentValue(config.mcpServers, 'mcpServers')
       // A namespace without a readable catalog (mid-reload / unregistered) is
       // NOT an empty catalog: treating it as one would prune every live row.
-      if (catalog === undefined || catalog === null || typeof catalog !== 'object' || Array.isArray(catalog)) return undefined
-      return catalog
+      if (catalog !== undefined && catalog !== null && typeof catalog === 'object' && !Array.isArray(catalog)) {
+        base = { ...(catalog as Record<string, OrchestrationMcpServer>) }
+      }
     } catch {
-      return undefined
+      base = undefined
     }
+    const managed = readManagerServerNames()
+    if (managed.size === 0) return base
+    const merged = base ?? {}
+    for (const name of managed) {
+      merged[name] = { ...merged[name], serverName: merged[name]?.serverName ?? name, managed: true }
+    }
+    return merged
   }
 
   /**
@@ -1259,7 +1581,7 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
   // A delegated child's approval policy is pinned `never`, so its asks used to
   // dead-end. The forwarder resolves them through the nearest live ROOT session:
   // rails first, then a session-scoped grant, then the root's mode — Full access
-  // applies one bounded parent judgement in the operator's place (doc 82 item 8),
+  // matches the root's own Full-access standing consent (doc 82 item 8),
   // every other mode keeps the existing human card. See forwarding.ts.
 
   /** Live Agent slice the root walk reads (structural `ctx.get('agents')`). */
@@ -1279,23 +1601,24 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
     for (let hop = 0; hop < 33; hop += 1) {
       if (current === undefined) return undefined
       const header = current.session?.header
-      const parentSession = header?.parentSession
-      if (parentSession === undefined || parentSession === '') {
+      const authority = classifySessionAuthority(header)
+      if (authority.kind === 'root' || authority.kind === 'missing') {
         const id = typeof header?.id === 'string' && header.id !== '' ? header.id : (current.id ?? '')
         if (id === '') return undefined
         const cwd = typeof header?.cwd === 'string' && header.cwd !== '' ? header.cwd : undefined
         return { id, agent: current, ...cwd !== undefined ? { cwd } : {} }
       }
-      current = agents.get(String(parentSession))
+      if (authority.parentSessionId === undefined) return undefined
+      current = agents.get(authority.parentSessionId)
     }
     return undefined
   }
 
   /**
    * The root's effective mode for a forwarded ask: Full access / no restrictions
-   * (sandbox `danger-full-access` + approval `never`) applies one bounded parent
-   * judgement in the operator's place (doc 82 item 8); approval `never` without
-   * full access is unattended (no card possible); everything else is interactive.
+   * (sandbox `danger-full-access` + approval `never`) matches the root's standing
+   * consent (doc 82 item 8); approval `never` without full access is unattended
+   * (no card possible); everything else is interactive.
    */
   function rootModeOf(root: RootHandle): RootMode | undefined {
     const agent = root.agent as AgentLike
@@ -1309,24 +1632,54 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
   }
 
   /**
-   * The parent's own effective-policy ceiling for one rail class. The boundary
-   * ceiling is the root's sandbox scope; every other rail runs the same policy
-   * ladder under the root's role, so the operator's own deny rules and explicit
-   * allows decide. An ask or deny there means the child's card stays closed.
+   * The root's actual policy decision for one tool/command under its role.
+   * Child-role denies are enforced at spawn through the trusted role filter,
+   * not inferred here from a descriptor label or inherited preset.
+   */
+  function rootPolicyDecision(query: {
+    root: RootHandle
+    toolName: string
+    command?: string
+  }): ReturnType<typeof resolvePolicy> {
+    const agent = query.root.agent as AgentLike
+    const custom = query.toolName.startsWith('custom_') && query.command !== undefined
+    const config = readPermissionConfig()
+    const sandboxMode = readSandboxMode(agent)
+    return resolvePolicy({
+      toolName: query.toolName,
+      ...custom
+        ? { customCommand: query.command }
+        : query.command !== undefined ? { command: query.command } : {},
+      agent: askingAgentOf({ agent }),
+      reviewer: false,
+      config,
+      sandboxMode,
+      mcpServerNames: readMcpServerNames() ?? [],
+    })
+  }
+
+  /**
+   * The root's effective rail ceiling. Explicit deny wins; in Full access the
+   * root's standing consent allows an ask exactly as it would for the root;
+   * otherwise only an outright allow passes.
    */
   function parentAllowsRail(query: ParentRailQuery): boolean {
     const agent = query.root.agent as AgentLike
+    const decision = rootPolicyDecision(query)
+    if (decision.kind === 'deny') return false
     if (query.rail === 'boundary') return readSandboxMode(agent) === 'danger-full-access'
-    const decision = resolvePolicy({
-      toolName: query.toolName,
-      ...query.command !== undefined ? { command: query.command } : {},
-      agent: askingAgentOf({ agent }),
-      reviewer: false,
-      config: readPermissionConfig(),
-      sandboxMode: readSandboxMode(agent),
-      mcpServerNames: readMcpServerNames() ?? [],
-    })
-    return decision.kind === 'allow'
+    return rootModeOf(query.root) === 'full-access' || decision.kind === 'allow'
+  }
+
+  /**
+   * The root's effective decision for an ordinary Full-access ask. This is the
+   * "match parent" authority: explicit deny wins, otherwise the root's
+   * Full-access standing consent decides. No model judgement is involved.
+   */
+  function parentAllowsAsk(query: ParentAskQuery): boolean {
+    const decision = rootPolicyDecision(query)
+    if (decision.kind === 'deny') return false
+    return rootModeOf(query.root) === 'full-access'
   }
 
   /**
@@ -1351,6 +1704,14 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
       ...query.recommendation !== undefined ? { recommendation: query.recommendation } : {},
       ...query.broadAllow !== undefined ? { broadAllow: query.broadAllow } : {},
       ...query.signal !== undefined ? { signal: query.signal } : {},
+      origin: {
+        kind: 'child',
+        sessionId: query.origin.childSessionId,
+        rootSessionId: query.origin.rootSessionId,
+        label: query.origin.label,
+        depth: query.origin.depth,
+      },
+      ...query.originCallId === undefined ? {} : { originCallId: query.originCallId },
     })
   }
 
@@ -1361,8 +1722,8 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
    * deadline). Every miss returns undefined (the forwarder keeps its derived
    * line): no `llm`, no default-model selection, provider error, timeout, cut,
    * or unparseable output. On the card the answer is advisory presentation
-   * only; in Full access (no card) the forwarder APPLIES the suggestion as the
-   * parent's judgement, and `query.applied` tells the prompt so.
+   * only; Full access no longer invokes the model because the root's effective
+   * decision is the child's authority.
    */
   async function forwardedRecommendation(query: RecommendationQuery): Promise<ModelRecommendation | undefined> {
     const llm = ctx.get('llm') as {
@@ -1384,14 +1745,17 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
         ...query.args !== undefined ? { args: query.args } : {},
         origin: query.origin,
         workspaceRelation: query.workspaceRelation,
+        ...query.command !== undefined ? { command: query.command } : {},
         ...query.rail !== undefined ? { rail: query.rail } : {},
         decision: query.decision,
-        ...query.applied === true ? { applied: true } : {},
       },
       {
         stream: options => llm.stream!(options),
         provider,
         model,
+        // Routing-affinity: the ask's conversation identity travels with the
+        // one-shot so the adapter can stamp the provider's session header.
+        ...query.sessionId !== undefined && query.sessionId !== '' ? { sessionId: query.sessionId } : {},
         timeoutMs: RECOMMENDATION_TIMEOUT_MS,
         // One observable line per miss (this harness's logger drops debug);
         // the derived line is kept either way, so the card never suffers.
@@ -1403,14 +1767,35 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
     )
   }
 
-  // Per-turn judgement budget (Full access, doc 82 item 8): the forwarder caps
-  // how many parent judgements one root turn may spend. `turn/start` bumps the
-  // root session's turn identity; the forwarder resets its budget on the bump.
-  // The same event drives the idle-parent park failsafe (doc 04 §6, doc 11):
+  // `turn/start` drives the idle-parent park failsafe (doc 04 §6, doc 11):
   // asks parked while the root sat between turns replay here, in FIFO order,
   // under the root's policy at that moment.
-  const rootTurns = new Map<string, number>()
   const approvalParks = createApprovalParkJournal()
+
+  /**
+   * Bind one presented card to the root turn that is open at dispatch. The
+   * approval audit pair must be turn-enclosed; aborting on the turn's own end
+   * (or on a newer turn start) makes a late answer resolve `cancelled` instead
+   * of authorising a tool for a turn that is already over. A session that is
+   * gone yields an un-aborted signal, so the card stays bound only to the
+   * child ask's own lifetime (no new failure mode).
+   */
+  function bindRootTurn(root: RootHandle): { signal: AbortSignal; release(): void } {
+    const session = (root.agent as { session?: { id?: unknown } | undefined } | undefined)?.session
+    const sessionId = typeof session?.id === 'string' ? session.id : undefined
+    const controller = new AbortController()
+    if (sessionId === undefined) return { signal: controller.signal, release: () => {} }
+    const off = ctx.on('session/event', ((candidate: { id?: string }, event: { type?: string }) => {
+      if (candidate?.id !== sessionId) return
+      if (event?.type === 'turn/end' || event?.type === 'turn/start') {
+        controller.abort(new Error('the root turn changed before the forwarded ask was answered'))
+      }
+    }) as never)
+    return {
+      signal: controller.signal,
+      release: () => { off() },
+    }
+  }
 
   const approvalForwarding = new ChildApprovalForwarder({
     findRoot: liveRootOf,
@@ -1418,11 +1803,12 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
     parentAllowsRail,
     askRoot: requestRootApproval,
     recommendation: forwardedRecommendation,
-    turnOf: (root: RootHandle) => String(rootTurns.get(root.id) ?? 0),
+    parentAllowsAsk,
     isRootIdle: (root: RootHandle) => {
       const agent = root.agent as { session?: Parameters<typeof hasOpenTurn>[0] | undefined } | undefined
       return agent?.session === undefined ? false : !hasOpenTurn(agent.session)
     },
+    bindRootTurn,
     parkJournal: approvalParks,
     report: (line: string) => process.stderr.write(`[enpoi-capabilities] ${line}\n`),
     depthCap: () => {
@@ -1435,7 +1821,6 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
     const disposeTurn = ctx.on('session/event', ((session: { id?: string }, event: { type?: string }) => {
       if (typeof session?.id !== 'string' || session.id === '') return undefined
       if (event?.type === 'turn/start') {
-        rootTurns.set(session.id, (rootTurns.get(session.id) ?? 0) + 1)
         // The root returned: replay every ask parked while it sat between turns.
         approvalForwarding.replayParked(session.id)
       }
@@ -1443,17 +1828,24 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
     }) as never)
     const disposeDisposed = ctx.on('session/disposed', ((session: { id?: string }) => {
       if (typeof session?.id !== 'string') return
-      rootTurns.delete(session.id)
       // A parked ask must not outlive the child or root session it belongs to.
       approvalForwarding.releaseSession(session.id, 'the session ended before the ask was resolved')
+    }) as never)
+    // `interrupt_agent` stops the child's turn; a card still pending for that
+    // child would otherwise be answerable after the stop and could allow the
+    // very tool the parent interrupted.
+    const disposeInterrupt = ctx.on('subagent/interrupted' as never, ((childSessionId: string) => {
+      if (typeof childSessionId !== 'string' || childSessionId === '') return
+      approvalForwarding.interruptChild(childSessionId, 'the parent interrupted this child before the approval was answered')
     }) as never)
     return () => {
       disposeTurn()
       disposeDisposed()
+      disposeInterrupt()
       // Plugin disposal releases every parked child with a corrective denial.
       approvalForwarding.dispose()
     }
-  }, 'enpoi-capabilities: forwarded-ask turn budget + park replay')
+  }, 'enpoi-capabilities: forwarded-ask park replay')
   // Finality seam (doc 55): the core tool registry's ask path reads
   // `forwardedApprovals` so an outer ask or a reviewer denial cannot re-open a
   // call a forwarded child ask already allowed. Keyed by the requester's
@@ -1494,21 +1886,50 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
       const mcpDenial = sessionMountsAccess.toolDenyReason(execSession as { id: string }, exec.name)
       if (mcpDenial !== '') return { kind: 'deny', reason: mcpDenial }
     }
+    const compressorDenial = evaluateCompressorRetrieve(exec, compressorOwnership, compressorLineageLookup)
+    if (compressorDenial !== undefined) {
+      return { kind: 'deny', reason: compressorDenial }
+    }
     const config = readPermissionConfig()
     const isBash = exec.name === 'bash'
     // Custom tools (enpoi-custom-tools): the rendered command enters the SAME
-    // evaluator bash uses, so dangerous verbs/wrappers/interpreters ask or deny
-    // exactly as they would for bash. The seam is optional: without the plugin
-    // the tool name alone resolves through the matrix/defaults.
-    const customCommand = !isBash && exec.name.startsWith('custom_')
-      ? (ctx.get('customToolCommands') as { render?: (name: string, args: unknown) => { command?: string } | undefined } | undefined)
-        ?.render?.(exec.name, exec.arguments)?.command
+    // evaluator bash uses; the seam pins it to the trusted session/call identity
+    // so execution cannot fall back to a re-render after settings change.
+    const customSeam = !isBash && exec.name.startsWith('custom_')
+      ? ctx.get('customToolCommands') as {
+        render?: (
+          name: string,
+          args: unknown,
+          identity?: { sessionId?: string; callId?: string | number },
+        ) => { command?: string } | undefined
+        discard?: (name: string, identity?: { sessionId?: string; callId?: string | number }) => void
+      } | undefined
       : undefined
-    // A delegated child is identified once per call: its policy resolution
-    // must not consume a config standing grant, because the ask has to reach
-    // the parent-forwarding path (rails, parent policy, or card) rather than
-    // run silently on a grant the main session recorded.
+    const agentSessionId = (exec.agent as { id?: unknown } | undefined)?.id
+    const execSessionId = typeof agentSessionId === 'string'
+      ? agentSessionId
+      : typeof execSession?.id === 'string' ? execSession.id : undefined
+    const customIdentity = {
+      ...execSessionId === undefined ? {} : { sessionId: execSessionId },
+      ...exec.callId === undefined ? {} : { callId: exec.callId },
+    }
+    const customCommand = customSeam
+      ?.render?.(exec.name, exec.arguments, customIdentity)?.command
+    const discardCustomSnapshot = (): void => {
+      if (customSeam !== undefined) customSeam.discard?.(exec.name, customIdentity)
+    }
+    // Capture the exact command once. The policy decision, forwarder rails,
+    // card recommendation, and park record all use this value; no later path
+    // re-renders a custom command.
+    const capturedCommand = customCommand
+      ?? (isBash && typeof exec.arguments?.command === 'string' ? exec.arguments.command : undefined)
+    // A delegated child is identified once per call: any child marker (even
+    // without a usable parentSession) blocks root standing grants, root seat
+    // defaults, and root Full-access consent so ambiguous lineage fails closed.
+    const approvalPolicy = readApprovalPolicy(exec.agent)
+    const authority = classifySessionAuthority((exec.agent as { session?: { header?: SessionAuthorityHeader } } | undefined)?.session?.header)
     const delegated = delegatedChildOf(exec.agent as ChildAgentLike | undefined)
+    const isDelegated = authority.kind === 'delegated' || approvalPolicy?.delegated === true
     const decision = resolvePolicy({
       toolName: exec.name,
       command: isBash && typeof exec.arguments?.command === 'string' ? exec.arguments.command : undefined,
@@ -1519,34 +1940,49 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
       // Computed only for the gated tool: the descriptor scan is unnecessary
       // work for every other call.
       reviewer: exec.name === REVIEW_RUN_TOOL ? reviewerSeatOf(exec.agent, currentPresetOf) : false,
-      delegated: delegated !== undefined,
+      delegated: isDelegated,
       config,
       sandboxMode: readSandboxMode(exec.agent),
+      // The shipped attachment-store rail needs the mutating file tool's
+      // target path and the resolved home for a custom store location.
+      filePath: typeof exec.arguments?.file_path === 'string'
+        ? exec.arguments.file_path
+        : typeof exec.arguments?.path === 'string' ? exec.arguments.path : undefined,
+      dshHome: resolveDshHome(),
       mcpServerNames: readMcpServerNames() ?? [],
     })
     if (decision.kind === 'allow') return await next()
-    if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
+    if (decision.kind === 'deny') {
+      discardCustomSnapshot()
+      return { kind: 'deny', reason: decision.reason }
+    }
     // A session with approval prompts disabled (delegation pins 'never') cannot
     // answer this ask itself. A delegated child's ask is forwarded through the
-    // parent (below); any other such session denies here, naming the real actor
-    // (the session's approval policy) and the ask reason, so the model and the
-    // transcript show why the call could never run.
-    const approvalPolicy = readApprovalPolicy(exec.agent)
+    // parent (below); an orphan/ambiguous child without a usable parent fails
+    // closed instead of reaching root Full-access consent.
     if (approvalPolicy?.policy === 'never') {
-      // A delegated child is not dead-ended any more: forward the ask through
-      // the parent's existing machinery. The child suspends on this await and a
-      // rejection returns as its corrective tool error; rails and standing
-      // consent are decided in forwarding.ts, never here.
-      if (delegated !== undefined) {
+      if (isDelegated) {
+        if (delegated === undefined) {
+          discardCustomSnapshot()
+          const detail = authority.kind === 'delegated' ? authority.reason : 'delegated marker without usable parent session'
+          return {
+            kind: 'deny',
+            reason: `approval for ${exec.name} failed closed: delegated session has no usable parent session (${detail})`,
+          }
+        }
         const resolution = await approvalForwarding.forward({
           agent: exec.agent as ChildAgentLike | undefined,
           toolName: exec.name,
           args: exec.arguments,
           decision,
+          ...capturedCommand !== undefined ? { command: capturedCommand } : {},
           ...exec.callId !== undefined ? { callId: exec.callId } : {},
           ...exec.signal !== undefined ? { signal: exec.signal } : {},
         })
-        if (resolution.kind === 'deny') return { kind: 'deny', reason: resolution.reason }
+        if (resolution.kind === 'deny') {
+          discardCustomSnapshot()
+          return { kind: 'deny', reason: resolution.reason }
+        }
         // The forwarded decision is approval, not the whole gate: downstream
         // pre-execute layers (tool groups, mutation capture) still run. A
         // downstream ask cannot be satisfied from a child's `never` session, so
@@ -1560,8 +1996,10 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
             && approvalForwarding.resolvesFinalCall(delegated.childSessionId, String(exec.callId), exec.name)) {
             return { kind: 'allow', reason: 'the forwarded parent decision is final for this call' }
           }
+          discardCustomSnapshot()
           return { kind: 'deny', reason: `a downstream policy layer requires approval for ${exec.name}, which a delegated child's forwarded ask cannot satisfy` }
         }
+        if (downstream.kind === 'deny') discardCustomSnapshot()
         return downstream
       }
       // Full access (the corrected model, 2026-09-28): a MAIN/root
@@ -1570,7 +2008,7 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
       // resolves allow with the mode named and an audit line: no card, no
       // denial, rails included (rails are a child-forwarding concern; a root
       // call is the operator's own). A delegated child never reaches this
-      // branch (checked above), so the parent-judgement path is untouched.
+      // branch (checked above), so the forwarded-consent path is untouched.
       if (isFullAccessMode(approvalPolicy.policy, readSandboxMode(exec.agent))) {
         process.stderr.write(
           `[enpoi-capabilities] audit: allowed ${exec.name} for the main session in Full access mode `
@@ -1580,12 +2018,24 @@ export function apply(ctx: Context, config: OrchestrationConfig = {} as Orchestr
         // (e.g. a tool the operator disabled) stands, but no layer may card
         // here — Full access never asks.
         const downstream = await next()
-        if (downstream.kind === 'deny') return downstream
+        if (downstream.kind === 'deny') {
+          discardCustomSnapshot()
+          return downstream
+        }
         return { kind: 'allow', reason: FULL_ACCESS_ASK_REASON }
       }
+      discardCustomSnapshot()
       return {
         kind: 'deny',
         reason: `${exec.name} was denied automatically: this ${approvalPolicy.delegated ? 'delegated subagent' : 'session'} runs with approval prompts disabled, so the approval policy denied it without asking a user. It required approval because: ${decision.reason}.`,
+      }
+    }
+    if (isDelegated && delegated === undefined) {
+      discardCustomSnapshot()
+      const detail = authority.kind === 'delegated' ? authority.reason : 'delegated marker without usable parent session'
+      return {
+        kind: 'deny',
+        reason: `approval for ${exec.name} failed closed: delegated session has no usable parent session (${detail})`,
       }
     }
     // ask: stash the grant proposal for the host-side allow-always writer.
@@ -1736,3 +2186,9 @@ export type { CapabilitiesState, CapabilityDescriptor, CapabilityKind } from './
 export { KNOWN_CAPABILITIES, PROTECTED_CAPABILITIES } from './types'
 export { initialCapabilitiesState } from './state'
 export { evaluateToolCall } from './enforcement'
+export {
+  COMPRESSOR_RETRIEVE_DENIAL,
+  COMPRESSOR_RETRIEVE_TOOL,
+  createCompressorOwnershipStore,
+  evaluateCompressorRetrieve,
+} from './compressor-ownership'

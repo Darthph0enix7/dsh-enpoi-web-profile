@@ -24,25 +24,38 @@ const DOCUMENT = [
   '    sessionId: sess-abc',
   '    remoteSessionId: sess-xyz',
   '    endpoint: "https://laptop.pike-acrux.ts.net:8443"',
-  '    token: null',
+  '    tokenHash: sha256$0000000000000000000000000000000000000000000000000000000000000000',
+  '    outboundToken: outbound-secret-co-dev',
   '    runawayCeiling: null',
   '    allowModelChange: false',
   '    create:',
   '      cwd: /home/user/projects/thing',
   '      agentPreset: standard',
+  '      allowAgentPresets: [standard, sysadmin]',
+  '      provider: antigravity',
+  '      model: gemini-3.8-flash-tiered',
+  '      chain: loopback',
+  '      reasoningEffort: high',
   '  - alias: caller-only',
   '    peer: macbook',
   '    exposure: answer-only',
   '    endpoint: https://macbook.tail:8443',
+  '    inboundToken: inbound-secret-caller-only',
+  '    create:',
+  '      agentPreset: standard',
+  '      allowAgentPresets:',
+  '        - standard',
+  '        - orchestrator',
   '  - alias: host-only',
   '    peer: desktop',
   '    exposure: debug',
+  '    insecure: true',
   '    sessionId: sess-host',
   '',
 ].join('\n')
 
 describe('pairing document parser', () => {
-  it('parses entries, nested create defaults, comments, and quoted URLs', () => {
+  it('parses entries, outboundToken, nested create defaults, comments, and ignores host credential fields', () => {
     const parsed = parsePairingDocument(DOCUMENT, 'test.yaml')
     expect(parsed.device).toBe('serverlocal')
     expect(parsed.pairings).toHaveLength(3)
@@ -50,9 +63,71 @@ describe('pairing document parser', () => {
     expect(coDev.alias).toBe('co-dev')
     expect(coDev.endpoint).toBe('https://laptop.pike-acrux.ts.net:8443')
     expect(coDev.remoteSessionId).toBe('sess-xyz')
-    expect(coDev.token).toBeUndefined()
+    expect(coDev.outboundToken).toBe('outbound-secret-co-dev')
+    expect('tokenHash' in coDev).toBe(false)
+    expect('inboundToken' in coDev).toBe(false)
+    expect('insecure' in coDev).toBe(false)
     expect(coDev.runawayCeiling).toBeUndefined()
     expect(coDev.create).toMatchObject({ cwd: '/home/user/projects/thing', agentPreset: 'standard' })
+    expect(coDev.createRouting).toEqual({
+      provider: 'antigravity',
+      model: 'gemini-3.8-flash-tiered',
+      chain: 'loopback',
+      reasoningEffort: 'high',
+    })
+    const callerOnly = parsed.pairings[1]!
+    expect(callerOnly.outboundToken).toBeUndefined()
+    expect('inboundToken' in callerOnly).toBe(false)
+    expect(callerOnly.create?.allowAgentPresets).toEqual(['standard', 'orchestrator'])
+    const hostOnly = parsed.pairings[2]!
+    expect('insecure' in hostOnly).toBe(false)
+  })
+
+  it('rejects the legacy token key naming outboundToken and never echoes its secret', () => {
+    const secret = 'legacy-secret-must-not-leak'
+    for (const raw of [
+      `version: 1\ndevice: x\npairings:\n  - alias: pc\n    peer: serverlocal\n    endpoint: https://x\n    token: ${secret}\n`,
+      'version: 1\ndevice: x\npairings:\n  - alias: pc\n    peer: serverlocal\n    endpoint: https://x\n    token: null\n',
+    ]) {
+      let caught: unknown
+      try {
+        parsePairingDocument(raw, 't')
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(PairingDocumentError)
+      expect((caught as Error).message).toContain('outboundToken')
+      expect((caught as Error).message).toContain('ambiguous key "token"')
+      expect((caught as Error).message).not.toContain(secret)
+    }
+  })
+
+  it('rejects malformed outboundToken without echoing its value', () => {
+    const raw = 'version: 1\ndevice: x\npairings:\n  - alias: pc\n    peer: serverlocal\n    endpoint: https://x\n    outboundToken: ""\n'
+    expect(() => parsePairingDocument(raw, 't')).toThrowError(/outboundToken must be a non-empty string/u)
+  })
+
+  it('rejects a create routing half-pair as a malformed pairing', () => {
+    const partial = 'version: 1\ndevice: x\npairings:\n  - alias: pc\n    peer: serverlocal\n    endpoint: https://x\n    create:\n      provider: antigravity\n'
+    expect(() => parsePairingDocument(partial, 't'))
+      .toThrowError(/create\.provider and create\.model must be provided together/u)
+    const flipped = 'version: 1\ndevice: x\npairings:\n  - alias: pc\n    peer: serverlocal\n    endpoint: https://x\n    create:\n      model: gemini-3.8-flash-tiered\n'
+    expect(() => parsePairingDocument(flipped, 't'))
+      .toThrowError(/create\.provider and create\.model must be provided together/u)
+  })
+
+  it('leaves createRouting absent without a provider/model pair and ignores lone qualifiers', () => {
+    const parsed = parsePairingDocument(DOCUMENT, 'test.yaml')
+    // caller-only has no create block at all.
+    expect(parsed.pairings[1]!.createRouting).toBeUndefined()
+    const qualifiersOnly = 'version: 1\ndevice: x\npairings:\n  - alias: pc\n    peer: serverlocal\n    endpoint: https://x\n    create:\n      chain: loopback\n      reasoningEffort: high\n'
+    expect(parsePairingDocument(qualifiersOnly, 't').pairings[0]!.createRouting).toBeUndefined()
+  })
+
+  it('rejects a non-string create routing field when the pair is present', () => {
+    const wrongType = 'version: 1\ndevice: x\npairings:\n  - alias: pc\n    peer: serverlocal\n    endpoint: https://x\n    create:\n      provider: antigravity\n      model: 42\n'
+    expect(() => parsePairingDocument(wrongType, 't'))
+      .toThrowError(/create\.model must be a non-empty string when present/u)
   })
 
   it('resolves only dialable caller-role entries', () => {
@@ -62,10 +137,21 @@ describe('pairing document parser', () => {
     expect(resolveCallerPairing(parsed, 'co-dev').create).toMatchObject({ agentPreset: 'standard' })
   })
 
-  it('fails loud when the alias is not dialable and names the available aliases', () => {
+  it('fails loud on an unknown alias, naming each available alias and its target device', () => {
     const parsed = parsePairingDocument(DOCUMENT, 'test.yaml')
-    expect(() => resolveCallerPairing(parsed, 'host-only')).toThrowError(/available: co-dev, caller-only/u)
+    // The alias names the pairing, not the target host: the caller-role alias
+    // is the same string on both devices, so each entry reports its peer.
+    expect(() => resolveCallerPairing(parsed, 'host-only'))
+      .toThrowError('no caller-role pairing with alias "host-only"; available: co-dev → laptop, caller-only → macbook')
+    expect(() => resolveCallerPairing(parsed, 'missing'))
+      .toThrowError('no caller-role pairing with alias "missing"; available: co-dev → laptop, caller-only → macbook')
     expect(() => resolveCallerPairing(parsed, 'missing')).toThrowError(PairingDocumentError)
+  })
+
+  it('names the missing-entry reason when no caller-role entry is dialable', () => {
+    const parsed = parsePairingDocument('version: 1\ndevice: x\npairings:\n  - alias: host-only\n    peer: desktop\n', 't')
+    expect(() => resolveCallerPairing(parsed, 'pc'))
+      .toThrowError('no caller-role pairing with alias "pc"; no caller-role entries (an entry needs `endpoint` and `peer`)')
   })
 
   it('rejects bad version, aliases, endpoints, and trailing content', () => {

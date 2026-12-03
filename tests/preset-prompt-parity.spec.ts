@@ -22,6 +22,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt, {
   PERSONA_PREFIX_SECTION,
   PERSONA_SUFFIX_SECTION,
@@ -86,8 +87,9 @@ describe('preset prompt parity (cache-neutral switch contract)', () => {
         .filter((row, index) => JSON.stringify(row.config ?? null) !== JSON.stringify(rows[seat][index].config ?? null))
         .map(row => row.id)
       // `persona` carries the per-preset doctrine (the tail); `enpoi-orchestration`
-      // carries the seat id, which only resolves group pre-attach — with the
-      // shipped catalog the rendered menu is identical for every main seat.
+      // carries the seat id, which only resolves group pre-attach and menu
+      // visibility — the shipped catalog pre-attaches the creator trio to the
+      // creator seat alone.
       expect(differing, `${seat} differing configs`)
         .toEqual(seat === 'orchestrator' ? [] : ['persona', 'enpoi-orchestration'])
     }
@@ -101,27 +103,34 @@ describe('preset prompt parity (cache-neutral switch contract)', () => {
       }
     }
 
-    // Recovery continuation is on in every cache-paired preset: the two
-    // control rows must stay declared and enabled together.
+    // Recovery continuation is on in every cache-paired preset: ONE control row
+    // registers send_message, list_agents and wait_agent from its root export
+    // (there is no `./list-agents` subpath), and Enpoi turns interrupt_agent off.
     for (const seat of seats) {
       const rows = allRowsOf(seat)
-      for (const id of ['tool-subagent-control', 'tool-subagent-list-agents']) {
-        const row = rows.find(item => item.id === id)
-        expect(row, `${seat} must declare ${id}`).toBeDefined()
-        expect(row!.disabled, `${seat} ${id} must be enabled`).not.toBe(true)
-      }
+      const control = rows.find(item => item.id === 'tool-subagent-control')
+      expect(control, `${seat} must declare tool-subagent-control`).toBeDefined()
+      expect(control!.name, `${seat} control row`).toBe('@deepseek-ai/dsh-tool-subagent-control')
+      expect(control!.disabled, `${seat} control row must be enabled`).not.toBe(true)
+      expect((control!.config as { interrupt?: unknown } | undefined)?.interrupt, `${seat} interrupt_agent`).toBe(false)
+      expect(rows.find(item => item.id === 'tool-subagent-list-agents'), `${seat} must not declare a list-agents row`).toBeUndefined()
     }
 
     // `enpoi-orchestration` differs only by the seat label, and the seat only resolves group
-    // pre-attach: with the shipped catalog the rendered menu is identical for every main seat.
+    // pre-attach and menu visibility: the shipped catalog pre-attaches the creator trio to
+    // the creator seat alone, and the orchestrator/sysadmin menus are byte-identical because
+    // both hide the creator family.
     const catalog = resolveToolGroups(undefined)
     const orchestratorAttach = preAttachFor(catalog, 'orchestrator')
+    expect(orchestratorAttach).toEqual([])
     expect(orchestratorAttach).toEqual(preAttachFor(catalog, 'sysadmin'))
-    expect(orchestratorAttach).toEqual(preAttachFor(catalog, 'creator'))
-    const menu = (seat: string): string => renderMenuText(catalog, new Set(preAttachFor(catalog, seat)))
+    expect(preAttachFor(catalog, 'creator')).toEqual(['creator'])
+    const menu = (seat: string): string => renderMenuText(catalog, new Set(preAttachFor(catalog, seat)), [], seat)
     expect(menu('orchestrator')).toBe(menu('sysadmin'))
-    expect(menu('orchestrator')).toBe(menu('creator'))
     expect(menu('orchestrator')).toContain('peer')
+    // Awareness for the seat-hidden family: notice for every seat, attach state only for the owner.
+    expect(menu('orchestrator')).toContain('Creator-seat-only family')
+    expect(menu('creator')).toContain('(3 tools, attached)')
   })
 
   it('mounts the profile skills dir on every fleet preset', () => {
@@ -182,6 +191,7 @@ describe('preset prompt parity (cache-neutral switch contract)', () => {
     const seats = ['orchestrator', 'sysadmin', 'creator'] as const
     const scopes: Array<{ dispose: () => Promise<void> }> = []
     try {
+      await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt)
       // Injecting `systemPrompt` is how a context registers prompt sections (`ctx.systemPrompt`
       // is guarded); the sentinels land on the global layer and the personas on their scopes.

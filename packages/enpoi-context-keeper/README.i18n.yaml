@@ -1,0 +1,25 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write profile/web/packages/enpoi-context-keeper/README.md
+/dsh-enpoi-context-keeper:
+  en: 1d3556a55494cb27
+  zh: 6f366927c2524b11
+/dsh-enpoi-context-keeper/living-brief:
+  en: d8343de966047415
+  zh: 1cce695e536a5e1e
+/dsh-enpoi-context-keeper/state-checkpoints:
+  en: 6c5cf5a57b3dcc11
+  zh: 9edd35e46175fb93
+/dsh-enpoi-context-keeper/claims:
+  en: 68465549b7cf6703
+  zh: 2d12a7ee0beb7c89
+/dsh-enpoi-context-keeper/configuration:
+  en: 7d732367a9a52202
+  zh: fb0370c7045bf4a6
+/dsh-enpoi-context-keeper/known-limitations:
+  en: 0ae80d38a015c186
+  zh: 8fd892c053805213
+/dsh-enpoi-context-keeper/tests:
+  en: 8b1a2bca483ccee0
+  zh: 8b1a2bca483ccee0

@@ -13,15 +13,26 @@ import { describe, expect, it } from 'vitest'
  * 1. Tool presentation stays native (`run_code` is not advertised).
  * 2. No settings/state row ships: no `llm-pi-ai` provider routes, no
  *    `agent-default-model`, no UI settings rows, no onboarding marker.
- * 3. The `enpoi-orchestration` row carries the template parameters only, never
- *    the operator-owned sections (capabilities, MCP catalog/status, personas,
- *    roles, councils, chains, catalog rules, UI preferences, permissions,
- *    whiteboard, tool groups).
+ * 3. The `enpoi-orchestration` row carries the template parameters and the
+ *    template registry entries only, never the operator-owned sections
+ *    (capabilities, MCP catalog/status, personas, councils, chains, catalog
+ *    rules, UI preferences, permissions, whiteboard, tool groups). `roles`
+ *    stays an operator-owned name with one narrow template exception:
+ *    designer/oracle with label/group/seat. `personas` never ships — the
+ *    keeper/compaction personas are route state written by the first-run seed
+ *    (packages/host/first-run).
  * 4. Exactly the three agent presets ship, with the upstream preset rows
- *    disabled, and nothing ever links the gated opencode free tier.
+ *    disabled, and no route reaches the gated opencode free tier
+ *    (`opencode/*-free`). The live content-based invariant (enabled chains,
+ *    `chain:` references, the default seat) belongs to the boot guard,
+ *    `scripts/disable-free-tier.mjs`, and is pinned by the sibling
+ *    `disable-free-tier.spec.ts`; this spec only guards the template, which
+ *    ships neither chains nor a seat.
  */
 
 const PATCH = readFileSync(new URL('../../../cordis.patch.yml', import.meta.url), 'utf8')
+/** The provider-sync plugin's own bundle patch (composed into the profile at install). */
+const PROVIDER_SYNC_PATCH = readFileSync(new URL('../../enpoi-provider-sync/cordis.patch.yml', import.meta.url), 'utf8')
 
 /** Settings rows the config editor creates on a configured machine. */
 const STATE_ROWS = [
@@ -38,16 +49,99 @@ const STATE_SECTIONS = [
   'chains', 'catalogRules', 'uiPreferences', 'permissions', 'whiteboard', 'toolGroups',
 ]
 
+/**
+ * Template registry exceptions: the only role entries the tracked template may
+ * carry. Pinned in lockstep with
+ * `scripts/verify-profile-template.mjs` and `scripts/install.sh` by
+ * `scripts/install-profile-merge.spec.ts`.
+ */
+const TEMPLATE_ROLE_IDS = ['designer', 'oracle']
+const TEMPLATE_ROLE_KEYS = ['label', 'group', 'seat']
+
+/** The `enpoi-orchestration` row body, ending before the next top-level row. */
+function orchestrationBody(patch: string): string {
+  const start = patch.indexOf('\n- id: enpoi-orchestration\n')
+  if (start === -1) throw new Error('missing enpoi-orchestration row')
+  const row = patch.slice(start + 1)
+  const end = row.indexOf('\n- ')
+  return end === -1 ? row : row.slice(0, end)
+}
+
+/** One 4-space section body: entries indent 6+; the next section starts at 4. */
+function templateSection(body: string, section: string): string | undefined {
+  const start = body.indexOf(`\n    ${section}:\n`)
+  if (start === -1) return undefined
+  const rest = body.slice(start + section.length + 7)
+  const end = rest.search(/^ {0,4}\S/m)
+  return end === -1 ? rest : rest.slice(0, end)
+}
+
+/** Parse a roles section into `{ id: { key: scalar } }`. */
+function parseRoles(body: string): Record<string, Record<string, string>> {
+  const section = templateSection(body, 'roles')
+  const roles: Record<string, Record<string, string>> = {}
+  if (section === undefined) return roles
+  let current: string | undefined
+  for (const line of section.split('\n')) {
+    if (line.trim() === '') continue
+    const id = /^      ([A-Za-z0-9_-]+):\s*$/.exec(line)
+    if (id !== null) {
+      current = id[1]!
+      roles[current] = {}
+      continue
+    }
+    const key = /^        ([A-Za-z0-9_-]+):\s*(\S.*?)\s*$/.exec(line)
+    if (key === null || current === undefined) throw new Error(`unrecognized roles line: ${line}`)
+    roles[current]![key[1]!] = key[2]!
+  }
+  return roles
+}
+
+/** The guard's rejection predicate over one orchestration body. */
+function templateEntryViolations(body: string): string[] {
+  const violations: string[] = []
+  const roles = templateSection(body, 'roles')
+  if (roles !== undefined) {
+    let current: string | undefined
+    for (const line of roles.split('\n')) {
+      if (line.trim() === '') continue
+      const id = /^      ([A-Za-z0-9_-]+):\s*$/.exec(line)
+      if (id !== null) {
+        current = id[1]
+        if (!TEMPLATE_ROLE_IDS.includes(current!)) violations.push(`role '${current}' is not a template role`)
+        continue
+      }
+      const key = /^        ([A-Za-z0-9_-]+):/.exec(line)
+      if (key === null) violations.push(`unrecognized role line '${line.trim()}'`)
+      else if (current === undefined) violations.push(`role key '${key[1]}' outside a role entry`)
+      else if (!TEMPLATE_ROLE_KEYS.includes(key[1]!)) violations.push(`role '${current}' carries operator key '${key[1]}'`)
+    }
+  }
+  return violations
+}
+
 describe('web profile patch template guard', () => {
-  it('presents every tool-presentation row as native (run_code is not advertised)', () => {
+  it('presents every tool-presentation row as both (native tools + run_code)', () => {
     const rows = PATCH.split('- id: tool-presentation').slice(1)
     expect(rows.length).toBeGreaterThan(0)
     for (const row of rows) {
       const config = row.slice(0, row.indexOf('\n\n'))
-      expect(config).toContain('mode: native')
-      expect(config).not.toContain('mode: both')
+      expect(config).toContain('mode: both')
+      expect(config).not.toContain('mode: native')
       expect(config).not.toContain('mode: ptc')
     }
+  })
+
+  it('ships the routing-affinity map for the opencode routes on the provider-sync row', () => {
+    // The plugin enforces these headers on every configured route, so a live
+    // provider block that predates the requirement converges on the next
+    // pass; the value is the header NAME (the adapter sends the session id).
+    const block = /sessionHeaders:\n((?: {10}[a-z0-9-]+: [A-Za-z0-9-]+\n)+)/.exec(PROVIDER_SYNC_PATCH)
+    expect(block, 'sessionHeaders map missing from the shipped provider-sync config').not.toBeNull()
+    expect(block![1]).toContain('opencode-go: x-opencode-session')
+    expect(block![1]).toContain('opencode: x-opencode-session')
+    // Still no provider routes in the shipped patch: only the plugin config.
+    expect(PATCH).not.toMatch(/^\s*providers:/m)
   })
 
   it('ships no settings/state rows', () => {
@@ -58,15 +152,37 @@ describe('web profile patch template guard', () => {
     expect(PATCH).not.toMatch(/^\s*providers:/m)
   })
 
-  it('ships no operator-owned orchestration sections', () => {
-    const start = PATCH.indexOf('\n- id: enpoi-orchestration\n')
-    expect(start).toBeGreaterThan(-1)
-    const row = PATCH.slice(start + 1)
-    const body = row.slice(0, row.indexOf('\n- '))
+  it('ships no operator-owned orchestration sections beyond the template role entries', () => {
+    const body = orchestrationBody(PATCH)
     for (const section of STATE_SECTIONS) {
+      if (section === 'roles') continue
       expect(body.includes(`\n    ${section}:\n`), `section ${section} must not ship`).toBe(false)
     }
     expect(body).toContain('parameters:')
+    expect(templateEntryViolations(body)).toEqual([])
+  })
+
+  it('ships no personas section: the first-run seed owns keeper/compaction routing', () => {
+    expect(orchestrationBody(PATCH)).not.toContain('    personas:')
+    expect(PATCH).not.toContain('kilo-auto/free')
+  })
+
+  it('ships only the designer/oracle roles with label/group/seat', () => {
+    const roles = parseRoles(orchestrationBody(PATCH))
+    expect(Object.keys(roles).sort()).toEqual(['designer', 'oracle'])
+    for (const [id, entry] of Object.entries(roles)) {
+      expect(Object.keys(entry).sort(), `role ${id} keys`).toEqual([...TEMPLATE_ROLE_KEYS].sort())
+    }
+    expect(roles['designer']).toEqual({ label: 'Designer', group: 'specialists', seat: 'true' })
+    expect(roles['oracle']).toEqual({ label: 'The Oracle', group: 'supervision', seat: 'true' })
+  })
+
+  it('rejects role entries outside the template allowlist', () => {
+    const body = orchestrationBody(PATCH)
+    const hostileRole = body.replace('    roles:\n', '    roles:\n      toto:\n        label: Operator\n')
+    expect(templateEntryViolations(hostileRole).join('\n')).toContain("role 'toto' is not a template role")
+    const hostileKey = body.replace('      designer:\n        label: Designer\n', '      designer:\n        persona: |\n          operator text\n        label: Designer\n')
+    expect(templateEntryViolations(hostileKey).join('\n')).toContain("role 'designer' carries operator key 'persona'")
   })
 
   it('ships exactly the three presets and keeps the upstream rows disabled', () => {
@@ -81,7 +197,15 @@ describe('web profile patch template guard', () => {
   })
 
   it('never routes into the gated opencode free tier', () => {
-    expect(PATCH).not.toMatch(/^\s*-? ?provider: opencode\s*$/m)
-    expect(PATCH).not.toMatch(/model: \S*-free\s*$/m)
+    // The invariant is content, not a chain name: `opencode/*-free` is gated
+    // server-side (403 FreeTierError). The tracked template carries no chains
+    // and no seat — those are operator state — so this guard rejects any such
+    // route the template might grow; the boot guard enforces the same content
+    // rule on the live document.
+    expect(PATCH).not.toMatch(/^\s*chains:/m)
+    expect(PATCH).not.toMatch(/^\s*chain:\s*\S/m)
+    for (const link of PATCH.matchAll(/^[ \t]*- provider: (\S+)\n[ \t]*model: (\S+)/gm)) {
+      expect(`${link[1]}/${link[2]}`, 'template link must not be gated free').not.toMatch(/^opencode\/.*-free$/)
+    }
   })
 })
